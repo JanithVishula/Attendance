@@ -22,6 +22,10 @@ for (const [letter, squad, list] of [['M', 'men', men], ['W', 'women', women]]) 
 }
 await addUser('M8', 'Ashan Wijeratne', 'men', 'player', 1);
 
+await db.run("UPDATE users SET post = 'vice_captain' WHERE index_no IN ('M2', 'W2')");
+await db.run("UPDATE users SET post = 'manager' WHERE index_no = 'M3'");
+await db.run("UPDATE users SET phone = '070 000 0000', batch = 'Engineering, batch 22' WHERE role = 'captain' OR post IS NOT NULL");
+
 await seedClub(db);
 const venue = (await db.get('SELECT id FROM venues')).id;
 const LENGTH = 240; // minutes

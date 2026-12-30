@@ -38,6 +38,11 @@ const text = (v, label, max = 80) => {
   if (s.length > max) fail(400, `${label} can be at most ${max} characters.`);
   return s;
 };
+const phoneNumber = (v) => {
+  if (!v) return null;
+  const s = text(v, 'Phone number', 20);
+  return /^\+?\d[\d -]{6,}$/.test(s) ? s : fail(400, 'Enter a phone number, such as 071 234 5678.');
+};
 const int = (v, label, min, max) => {
   if (!Number.isInteger(v) || v < min || v > max) fail(400, `${label} must be between ${min} and ${max}.`);
   return v;
@@ -187,7 +192,7 @@ export function createApp({ db, now = Date.now }) {
   const STAFF = ['captain', 'admin'];
 
   const publicUser = (u) => ({ id: u.id, name: u.name, indexNo: u.index_no, squad: u.squad, role: u.role,
-    batch: u.batch, hand: u.hand, photo_at: u.photo_at ?? null, mustChange: u.role !== 'player' && !!u.must_change });
+    batch: u.batch, hand: u.hand, post: u.post, phone: u.phone, photo_at: u.photo_at ?? null, mustChange: u.role !== 'player' && !!u.must_change });
 
   const routes = [
     // What visitors see before signing in: times and places only, never people or coordinates.
@@ -257,8 +262,9 @@ export function createApp({ db, now = Date.now }) {
     ['PUT', '/api/profile', ANY, async ({ user, body }) => {
       const batch = body.batch ? text(body.batch, 'Faculty and batch', 60) : null;
       const hand = body.hand ? oneOf(body.hand, ['right', 'left'], 'Playing hand') : null;
-      await run('UPDATE users SET batch = ?, hand = ? WHERE id = ?', batch, hand, user.id);
-      return publicUser({ ...user, batch, hand });
+      const phone = body.phone === undefined ? user.phone : phoneNumber(body.phone);
+      await run('UPDATE users SET batch = ?, hand = ?, phone = ? WHERE id = ?', batch, hand, phone, user.id);
+      return publicUser({ ...user, batch, hand, phone });
     }],
     ['POST', '/api/photo', ANY, async ({ user, body }) => {
       const data = Buffer.from(typeof body.data === 'string' ? body.data : '', 'base64');
@@ -272,8 +278,8 @@ export function createApp({ db, now = Date.now }) {
       return publicUser({ ...user, photo_at: null });
     }],
     ['GET', '/api/photos/:id', ANY, async ({ user, id, res }) => {
-      const p = await get('SELECT p.data, u.squad FROM photos p JOIN users u ON u.id = p.user_id WHERE p.user_id = ?', id);
-      const allowed = p && (id === user.id || user.role === 'admin' || (user.role === 'captain' && p.squad === user.squad));
+      const p = await get(`SELECT p.data, u.squad, u.active = 1 AND (u.role = 'captain' OR u.post IS NOT NULL) AS leader FROM photos p JOIN users u ON u.id = p.user_id WHERE p.user_id = ?`, id);
+      const allowed = p && (p.leader || id === user.id || user.role === 'admin' || (user.role === 'captain' && p.squad === user.squad));
       if (!allowed) fail(404, 'No photo.');
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=604800' }); // the address changes with each new photo
       res.end(Buffer.from(p.data));
@@ -284,6 +290,11 @@ export function createApp({ db, now = Date.now }) {
       await audit(user.id, 'remove_photo', { user: p.id });
       return {};
     }],
+
+    // Who runs the team, for everyone signed in. Index numbers stay out: for players they are all it takes to sign in.
+    ['GET', '/api/team', ANY, () => all(`SELECT u.id, u.name, u.squad, u.role, u.post, u.batch, u.phone, p.at AS photo_at
+      FROM users u LEFT JOIN photos p ON p.user_id = u.id
+      WHERE u.active = 1 AND u.role <> 'admin' AND (u.role = 'captain' OR u.post IS NOT NULL) ORDER BY u.role, u.post DESC, lower(u.name)`)],
 
     // Players
     ['GET', '/api/home', ['player', 'captain'], async ({ user }) => ({
@@ -510,7 +521,7 @@ export function createApp({ db, now = Date.now }) {
     }],
 
     // Captains and admins: players
-    ['GET', '/api/players', STAFF, async ({ user }) => (await all(`SELECT id, index_no, name, squad, role, active, pending, batch, hand, p.at AS photo_at
+    ['GET', '/api/players', STAFF, async ({ user }) => (await all(`SELECT id, index_no, name, squad, role, active, pending, batch, hand, post, phone, p.at AS photo_at
       FROM users LEFT JOIN photos p ON p.user_id = id
       WHERE role <> 'admin' ORDER BY active DESC, lower(name)`)).filter((p) => squadsOf(user).includes(p.squad))],
     ['POST', '/api/players', STAFF, async ({ user, body }) => {
@@ -528,17 +539,21 @@ export function createApp({ db, now = Date.now }) {
     ['PUT', '/api/players/:id', STAFF, async ({ user, id, body }) => {
       const p = await managedPlayer(user, id);
       if (body.role !== undefined && body.role !== p.role && user.role !== 'admin') fail(403, 'Only an admin can choose captains.');
+      if ((body.post !== undefined || body.phone !== undefined) && user.role !== 'admin') fail(403, 'Only an admin can change team positions.');
       if (body.active === false && p.id === user.id) fail(400, 'You cannot deactivate yourself.');
       const role = body.role === undefined ? p.role : oneOf(body.role, ['player', 'captain'], 'Role');
       const active = body.active === undefined ? p.active : body.active ? 1 : 0;
       const name = body.name === undefined ? p.name : text(body.name, 'Name');
+      let post = body.post === undefined ? p.post : body.post ? oneOf(body.post, ['vice_captain', 'manager'], 'Team position') : null;
+      if (role === 'captain' && post === 'vice_captain') post = body.post ? fail(400, 'A captain cannot also be vice-captain.') : null;
+      const phone = body.phone === undefined ? p.phone : phoneNumber(body.phone);
       const password = role === 'captain' && p.role === 'player' ? tempPassword() : null;
       const hash = password && (await hashPassword(password));
-      await run('UPDATE users SET role = ?, active = ?, name = ? WHERE id = ?', role, active, name, p.id);
+      await run('UPDATE users SET role = ?, active = ?, name = ?, post = ?, phone = ? WHERE id = ?', role, active, name, post, phone, p.id);
       if (password) await run('UPDATE users SET pass_hash = ?, must_change = 1 WHERE id = ?', hash, p.id);
       // A new captain must sign in again: their old sign-in never needed a password.
       if (!active || role !== p.role) await run('DELETE FROM logins WHERE user_id = ?', p.id);
-      await audit(user.id, 'change_player', { user: p.id, detail: `role ${role}, active ${active}` });
+      await audit(user.id, 'change_player', { user: p.id, detail: `role ${role}, active ${active}, post ${post}` });
       return password ? { name, indexNo: p.index_no, password } : {};
     }],
     ['POST', '/api/players/:id/approve', STAFF, async ({ user, id }) => {

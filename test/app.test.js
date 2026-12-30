@@ -271,6 +271,29 @@ test('editing weekly and single practices', async (t) => {
   assert.ok(ids.m1);
 });
 
+test('team page shows captains, vice-captains and the manager', async (t) => {
+  const { client, ids, admin } = await setup(t);
+  const [mc, m1, w1] = [await client('mc'), await client('m1'), await client('w1')];
+  const put = (c, id, body) => c.call('PUT', `/api/players/${id}`, body);
+  assert.equal((await put(mc, ids.m1, { post: 'manager' })).status, 403);
+  assert.equal((await put(mc, ids.m1, { phone: '0712345678' })).status, 403);
+  assert.equal((await put(admin, ids.m1, { post: 'boss' })).status, 400);
+  assert.equal((await put(admin, ids.mc, { post: 'vice_captain' })).status, 400);
+  assert.equal((await put(admin, ids.m1, { post: 'manager', phone: 'javascript:1' })).status, 400);
+  assert.equal((await put(admin, ids.m1, { post: 'manager', phone: '071 234 5678' })).status, 200);
+  assert.equal((await put(admin, ids.m2, { post: 'vice_captain' })).status, 200);
+  const team = async () => (await w1.call('GET', '/api/team')).data;
+  assert.deepEqual((await team()).map((p) => [p.name, p.role, p.post]).sort(),
+    [['Name m1', 'player', 'manager'], ['Name m2', 'player', 'vice_captain'], ['Name mc', 'captain', null], ['Name wc', 'captain', null]]);
+  assert.ok(!JSON.stringify(await team()).includes('index_no'));
+  assert.equal((await m1.call('GET', '/api/players')).status, 403, 'a manager is still an ordinary player');
+  assert.equal((await m1.call('PUT', '/api/profile', { hand: 'left' })).data.phone, '071 234 5678', 'kept when not sent');
+  await put(admin, ids.m2, { role: 'captain' });
+  assert.equal((await team()).find((p) => p.name === 'Name m2').post, null);
+  await put(admin, ids.m1, { active: false });
+  assert.equal((await team()).length, 3);
+});
+
 test('profile details and photos', async (t) => {
   const { client, admin, ids, base } = await setup(t);
   const [m1, m2, mc, wc] = [await client('m1'), await client('m2'), await client('mc'), await client('wc')];

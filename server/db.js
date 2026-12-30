@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS failures (                -- wrong sign-ins, so every
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS batch TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS hand TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS post TEXT;                            -- 'vice_captain' or 'manager': a title only, it gives no extra access
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;                           -- shown to the whole team for captains and people with a post
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS note TEXT;                         -- message to players
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS custom INTEGER NOT NULL DEFAULT 0; -- 1 once edited on its own
 CREATE INDEX IF NOT EXISTS attendance_user ON attendance(user_id);
