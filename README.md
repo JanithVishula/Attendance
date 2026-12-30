@@ -1,0 +1,87 @@
+# Mora TT Attendance
+
+Attendance for University of Moratuwa table tennis practices. Players check in on their phones, and captains confirm the register.
+
+## How attendance works
+
+1. Weekly practice times are set once under **Schedule**. One-time practices can be added too.
+2. During practice, a player taps **Check in**. The server checks its own clock and the player's distance from the venue.
+   - Up to the late cut-off (2.5 hours after the start by default): **Present**
+   - After that, until practice ends: **Late**
+   - Before or after practice, or too far away: refused
+3. When practice ends, everyone who did not check in becomes **Absent**.
+4. The squad's captain corrects any mistakes, giving a reason, and taps **Confirm register**. The register then locks.
+   Captains have 24 hours to do this. After that, only an admin can edit or confirm it.
+
+| | Player | Captain | Admin |
+|---|---|---|---|
+| Check in, see own record | Yes | Yes | No |
+| Registers, players, reports | No | Own squad | Both squads |
+| Schedule and venues | No | Own squad and shared practices, all venues | Everything |
+| Choose captains, reopen confirmed registers | No | No | Yes |
+
+## Signing in
+
+- **Players** type only their index number. An admin or captain adds them, or they create an account and wait for approval.
+- **Captains and admins** also need a password, because they can change attendance. Making someone a captain shows a temporary password once.
+
+## Try the demo
+
+Needs Node.js 22.13 or newer.
+
+    npm install
+    npm run demo
+
+Open the address it prints. Sign in as `M2` (player), or with the password `practice` as `M1` (men's captain), `W1` (women's captain) or `admin`.
+The demo needs no database account. Its data disappears when it stops. The hall is an approximate campus position. To check in from elsewhere, sign in as `admin`, go to Schedule, edit the venue and choose "Move to where I am now".
+
+## Set up with Neon
+
+1. Create a project at https://neon.com. Choose the **Singapore** region, the closest one to Sri Lanka. It cannot be changed later.
+2. In the Neon dashboard choose **Connect** and copy the pooled connection string.
+3. Copy `.env.example` to `.env` and paste it in as `DATABASE_URL`. This string gives full access to the data, so never share it or put it in git.
+4. Run these. The tables are created automatically.
+
+        npm install
+        npm run create-admin -- <login id> "<name>"
+        npm start
+
+5. Sign in as the admin. The New Gymnasium and the weekly practices (Monday and Wednesday 4:30 to 10 pm, Friday 6 to 10 pm, Saturday 9 am to 12 pm) are already there. The hall's map position comes from OpenStreetMap, so confirm it: stand in the hall with a phone, go to Schedule, edit the venue and choose "Move to where I am now". Then add the players.
+6. Open each captain under Players and choose **Make captain**.
+
+If an admin forgets their password, run `create-admin` again with the same login id.
+
+## Hosting
+
+- **HTTPS is required.** Phone browsers do not share location with plain `http://` sites, apart from `localhost`.
+- Host the site in or near Singapore, next to the database. A distant host makes every page slower.
+- Run one copy of the app. It needs no permanent disk, because all data is in Neon.
+- Neon's free plan can only restore the last 6 hours. Export a backup every week, for example with `pg_dump` and the direct (not pooled) connection string.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | none | Neon connection string |
+| `PORT` | 3000 | Port to listen on |
+| `TRUST_PROXY` | off | Set to `1` only behind an HTTPS proxy, so sign-in limits use each visitor's real address |
+
+## Changing practices
+
+- **Every week:** Schedule, then Edit next to the practice.
+- **One date only:** Practices, open the date, then Change this practice. You can also leave players a message there.
+- **Skip a date:** open it and choose Cancel this practice. It will not count in anyone's attendance.
+- **Extra practice:** Schedule, Add a practice, One time only.
+
+## Photos
+
+Players can add a profile photo, their faculty and batch, and playing hand. Photos are shrunk on the phone and stored in the database. Only the player, their captain and admins can see them, and captains and admins can remove them.
+
+## Limits to know about
+
+- Anyone who knows a player's index number can sign in as that player and see their record.
+- A determined player can fake GPS. The register flags two players using the same phone and shows refused far-away attempts, but the captain's look around the hall is the real check.
+- Location comes from the player's own phone, the same position Google Maps shows. The browser asks for permission first. It is read only at check-in, so the app cannot tell if someone leaves early. Captains can correct that.
+- Coordinates are not stored, only the distance from the venue and the GPS accuracy.
+
+## Tests
+
+    npm test
