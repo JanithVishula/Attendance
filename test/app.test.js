@@ -1,0 +1,299 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../server/db.js';
+import { createApp } from '../server/app.js';
+import { seedClub } from '../server/club.js';
+import { hashPassword } from '../server/auth.js';
+
+const at = (s) => Date.parse(`${s}:00+05:30`);
+const HALL = { lat: 6.8, lon: 79.9, accuracy: 20 };
+const FAR = { lat: 6.82, lon: 79.9, accuracy: 20 };
+const hash = await hashPassword('password1');
+const db = await openDb('memory');
+test.after(() => db.close());
+
+/** A server with its own database and a clock the test controls. Practice: Monday 4 Jan 2027, 4 to 6 pm. */
+async function setup(t, { squad = 'both' } = {}) {
+  const clock = { now: at('2027-01-03T09:00') };
+  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit RESTART IDENTITY');
+  const add = async (id, sq, role) => (await db.get('INSERT INTO users (index_no,name,squad,role,pass_hash,must_change,created_at) VALUES (?,?,?,?,?,0,?) RETURNING id',
+    id, `Name ${id}`, sq, role, hash, clock.now)).id;
+  const ids = { admin: await add('admin', null, 'admin'), mc: await add('mc', 'men', 'captain'), wc: await add('wc', 'women', 'captain'),
+    m1: await add('m1', 'men', 'player'), m2: await add('m2', 'men', 'player'), w1: await add('w1', 'women', 'player') };
+  const server = createApp({ db, now: () => clock.now });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const client = async (id, password = 'password1', dev = '') => {
+    let cookie = dev;
+    const call = async (method, path, body) => {
+      const res = await fetch(base + path, { method, headers: { cookie, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+      for (const c of res.headers.getSetCookie()) cookie = [cookie, c.split(';')[0]].filter(Boolean).join('; ');
+      const raw = await res.text();
+      let data = raw;
+      try { data = JSON.parse(raw); } catch { /* CSV */ }
+      return { status: res.status, data, cookie: () => cookie };
+    };
+    const login = await call('POST', '/api/login', { indexNo: id, password });
+    return { call, login, dev: () => cookie.split('; ').find((c) => c.startsWith('dev=')) };
+  };
+  const admin = await client('admin');
+  const venue = await admin.call('POST', '/api/venues', { name: 'Hall', lat: HALL.lat, lon: HALL.lon, radius: 100 });
+  const slot = { weekday: 1, start: '16:00', end: '18:00', squad, venueId: venue.data.id, grace: 10, openBefore: 0 };
+  assert.equal((await admin.call('POST', '/api/schedule', slot)).status, 200);
+  await admin.call('GET', '/api/me');
+  const sid = (await db.get("SELECT id FROM sessions WHERE date = '2027-01-04'")).id;
+  return { clock, db, ids, client, admin, sid, slot, base };
+}
+const checkin = (c, sid, fix = HALL) => c.call('POST', `/api/sessions/${sid}/checkin`, fix);
+
+test('check-in depends on server time and location', async (t) => {
+  const { clock, client, sid, db } = await setup(t);
+  const m1 = await client('m1');
+  const m2 = await client('m2');
+  clock.now = at('2027-01-04T15:59');
+  assert.equal((await checkin(m1, sid)).data.code, 'too_early');
+  clock.now = at('2027-01-04T16:05');
+  assert.equal((await checkin(m1, sid, FAR)).data.code, 'too_far');
+  assert.equal((await checkin(m1, sid, { ...HALL, accuracy: 900 })).data.code, 'inaccurate');
+  assert.equal((await checkin(m1, sid, { lat: 'x' })).status, 400);
+  assert.equal((await checkin(m1, sid)).data.status, 'present');
+  clock.now = at('2027-01-04T16:30');
+  assert.equal((await checkin(m1, sid)).data.status, 'present', 'a second tap keeps the first time');
+  assert.equal((await checkin(m2, sid)).data.status, 'late');
+  clock.now = at('2027-01-04T18:00');
+  const w1 = await client('w1');
+  assert.equal((await checkin(w1, sid)).data.code, 'closed');
+  assert.equal((await db.get("SELECT COUNT(*) n FROM attendance WHERE status = 'absent'")).n, 3);
+});
+
+test('captain corrects, confirms once, and only for their squad', async (t) => {
+  const { clock, client, admin, sid, ids } = await setup(t);
+  const mc = await client('mc');
+  const wc = await client('wc');
+  const put = (c, id, status, note = 'why') => c.call('PUT', `/api/sessions/${sid}/attendance/${id}`, { status, note });
+  assert.equal((await put(mc, ids.m1, 'present')).status, 409, 'not before practice');
+  assert.equal((await put(mc, ids.m2, 'excused')).status, 200);
+  clock.now = at('2027-01-04T17:00');
+  assert.equal((await mc.call('POST', `/api/sessions/${sid}/confirm`, { squad: 'men' })).status, 409, 'not during practice');
+  clock.now = at('2027-01-04T18:30');
+  assert.equal((await put(mc, ids.m1, 'present', '')).status, 400, 'reason needed');
+  assert.equal((await put(mc, ids.m1, 'present')).status, 200);
+  assert.equal((await put(mc, ids.w1, 'present')).status, 403);
+  assert.equal((await mc.call('POST', `/api/sessions/${sid}/confirm`, { squad: 'women' })).status, 403);
+  assert.equal((await mc.call('POST', `/api/sessions/${sid}/confirm`, { squad: 'men' })).status, 200);
+  assert.equal((await put(mc, ids.m1, 'late')).status, 409, 'locked');
+  assert.equal((await mc.call('POST', `/api/sessions/${sid}/reopen`, { squad: 'men' })).status, 403);
+  assert.equal((await put(wc, ids.w1, 'late')).status, 200, 'women stay open');
+  assert.equal((await admin.call('POST', `/api/sessions/${sid}/reopen`, { squad: 'men' })).status, 200);
+  assert.equal((await put(mc, ids.m1, 'late')).status, 200);
+  clock.now = at('2027-01-05T18:01');
+  assert.equal((await put(mc, ids.m1, 'present')).status, 409, '24 hours passed');
+  assert.equal((await admin.call('POST', `/api/sessions/${sid}/confirm`, { squad: 'men' })).status, 200);
+  const report = (await admin.call('GET', '/api/report?squad=men&from=2027-01-01&to=2027-01-31')).data;
+  assert.equal(report.practices, 1);
+  assert.equal(report.unconfirmed, 0);
+  assert.equal(report.players.find((p) => p.id === ids.m1).percent, 100);
+  assert.equal(report.players.find((p) => p.id === ids.m2).percent, null, 'excused is not counted');
+  const csv = (await admin.call('GET', '/api/report.csv?squad=men&from=2027-01-01&to=2027-01-31')).data;
+  assert.match(csv, /m1,Name m1,0,1,0,0,100/);
+});
+
+test('a captain rejection cannot be undone by the player', async (t) => {
+  const { clock, client, sid, ids } = await setup(t);
+  const [mc, m1] = [await client('mc'), await client('m1')];
+  clock.now = at('2027-01-04T16:05');
+  await checkin(m1, sid);
+  await mc.call('PUT', `/api/sessions/${sid}/attendance/${ids.m1}`, { status: 'absent', note: 'not in the hall' });
+  assert.equal((await checkin(m1, sid)).status, 409);
+});
+
+test('roster flags a shared phone and a far-away attempt', async (t) => {
+  const { clock, client, sid, ids } = await setup(t);
+  const m1 = await client('m1');
+  const m2 = await client('m2', 'password1', m1.dev());
+  const mc = await client('mc');
+  clock.now = at('2027-01-04T16:05');
+  await checkin(m2, sid, FAR);
+  let roster = (await mc.call('GET', `/api/sessions/${sid}/roster`)).data;
+  assert.ok(Number(roster.players.find((p) => p.id === ids.m2).refused_m) > 2000);
+  assert.equal(roster.players.length, 3, 'men only');
+  await checkin(m1, sid);
+  await checkin(m2, sid);
+  roster = (await mc.call('GET', `/api/sessions/${sid}/roster`)).data;
+  assert.deepEqual(roster.players.find((p) => p.id === ids.m1).sharedWith, ['Name m2']);
+  assert.ok(!('device' in roster.players[0]));
+});
+
+test('squad separation and roles', async (t) => {
+  const { clock, client, sid, ids, slot } = await setup(t, { squad: 'women' });
+  const [m1, mc] = [await client('m1'), await client('mc')];
+  clock.now = at('2027-01-04T16:05');
+  assert.equal((await checkin(m1, sid)).status, 403);
+  assert.equal((await mc.call('GET', `/api/sessions/${sid}/roster`)).status, 403);
+  assert.equal((await m1.call('GET', '/api/players')).status, 403);
+  assert.equal((await mc.call('PUT', `/api/players/${ids.m1}`, { role: 'captain' })).status, 403);
+  assert.equal((await mc.call('POST', `/api/players/${ids.w1}/reset`, {})).status, 403);
+  assert.equal((await mc.call('POST', '/api/schedule', { ...slot, weekday: 2 })).status, 403);
+  assert.equal((await mc.call('POST', '/api/schedule', { ...slot, weekday: 2, squad: 'men' })).status, 200);
+});
+
+test('schedule: overlaps, cancelling and stopping', async (t) => {
+  const { clock, client, admin, sid, slot, db } = await setup(t);
+  assert.equal((await admin.call('POST', '/api/schedule', { ...slot, start: '17:00', end: '19:00' })).status, 409);
+  assert.equal((await admin.call('POST', '/api/schedule', { ...slot, start: '18:00', end: '17:00' })).status, 400);
+  assert.equal((await admin.call('POST', '/api/sessions', { ...slot, date: '2027-01-02' })).status, 400);
+  assert.equal((await admin.call('POST', '/api/sessions', { ...slot, date: '2027-01-06' })).status, 200);
+  assert.equal((await admin.call('POST', `/api/sessions/${sid}/cancel`, { note: 'Hall closed' })).status, 200);
+  clock.now = at('2027-01-04T16:05');
+  const m1 = await client('m1');
+  assert.equal((await checkin(m1, sid)).data.code, 'cancelled');
+  clock.now = at('2027-01-04T19:00');
+  await admin.call('GET', '/api/me');
+  assert.equal((await db.get('SELECT COUNT(*) n FROM attendance')).n, 0, 'nobody is absent from a cancelled practice');
+  await admin.call('POST', `/api/sessions/${sid}/restore`, {});
+  await admin.call('GET', '/api/me');
+  assert.equal((await db.get('SELECT COUNT(*) n FROM attendance')).n, 5);
+  const weekly = (await admin.call('GET', '/api/schedule')).data.weekly[0];
+  assert.equal((await admin.call('DELETE', `/api/schedule/${weekly.id}`)).status, 200);
+  await admin.call('GET', '/api/me');
+  assert.equal((await db.get('SELECT COUNT(*) n FROM sessions WHERE schedule_id = ?', weekly.id)).n, 1, 'past kept, future gone');
+});
+
+test('accounts: index-only players, captain passwords, deactivation, throttling', async (t) => {
+  const { client, ids, db, base, admin } = await setup(t);
+  const mc = await client('mc');
+  const add = (players) => mc.call('POST', '/api/players', { squad: 'men', players });
+  assert.equal((await add([{ indexNo: 'n1', name: 'New' }, { indexNo: 'M1', name: 'Dup' }])).status, 409);
+  assert.equal((await db.get("SELECT COUNT(*) n FROM users WHERE index_no = 'n1'")).n, 0, 'all or nothing');
+  assert.equal((await add([{ indexNo: 'n1', name: '<b>New</b>' }])).data.added, 1);
+  const player = await client('n1', '');
+  assert.equal(player.login.data.mustChange, false, 'players need only the index number');
+  assert.equal((await player.call('GET', '/api/home')).status, 200);
+  const { id } = await db.get("SELECT id FROM users WHERE index_no = 'n1'");
+  assert.equal((await mc.call('PUT', `/api/players/${id}`, { role: 'captain' })).status, 403);
+  const created = (await admin.call('PUT', `/api/players/${id}`, { role: 'captain' })).data;
+  assert.equal((await player.call('GET', '/api/me')).status, 401, 'passwordless sign-in ends on promotion');
+  assert.equal((await client('n1', '')).login.data.code, 'password');
+  assert.equal((await client('n1', 'wrong')).login.status, 401);
+  const n1 = await client('n1', created.password);
+  assert.equal(n1.login.data.mustChange, true);
+  assert.equal((await n1.call('GET', '/api/home')).status, 403);
+  assert.equal((await n1.call('POST', '/api/password', { current: created.password, next: 'short' })).status, 400);
+  assert.equal((await n1.call('POST', '/api/password', { current: created.password, next: 'longenough' })).status, 200);
+  assert.equal((await n1.call('GET', '/api/home')).status, 200);
+  const m1 = await client('m1');
+  await mc.call('PUT', `/api/players/${ids.m1}`, { active: false });
+  assert.equal((await m1.call('GET', '/api/me')).status, 401);
+  for (let i = 0; i < 8; i++) await client('wc', 'wrong');
+  assert.equal((await client('wc')).login.status, 429);
+  assert.equal((await fetch(`${base}/api/players`)).status, 401);
+  assert.equal((await fetch(`${base}/..%2fserver/app.js`)).status, 404);
+  assert.equal((await fetch(`${base}/api/login`, { method: 'POST', body: '{}' })).status, 415);
+});
+
+test('sign-up waits for the right captain', async (t) => {
+  const { clock, client, db, sid, base } = await setup(t);
+  const signup = (b) => fetch(`${base}/api/signup`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ indexNo: 'new1', name: 'New Player', squad: 'men', ...b }) });
+  assert.equal((await signup({ name: ' ' })).status, 400);
+  assert.equal((await signup({ squad: 'both' })).status, 400);
+  assert.equal((await signup({ indexNo: 'M1' })).status, 409);
+  assert.equal((await signup({ role: 'admin' })).status, 200);
+  assert.equal((await signup({ indexNo: 'NEW1' })).status, 409);
+  const row = async () => (await db.get("SELECT * FROM users WHERE index_no = 'new1'"));
+  assert.equal((await row()).role, 'player');
+  assert.equal((await client('new1', '')).login.status, 403);
+  assert.equal((await client('nobody', '')).login.status, 401);
+  const [mc, wc] = [await client('mc'), await client('wc')];
+  assert.equal((await mc.call('GET', '/api/manage/sessions')).data.waiting, 1);
+  assert.equal((await wc.call('GET', '/api/manage/sessions')).data.waiting, 0);
+  const id = (await row()).id;
+  assert.equal((await wc.call('POST', `/api/players/${id}/approve`, {})).status, 403);
+  assert.equal((await mc.call('PUT', `/api/players/${id}`, { active: true })).status, 409);
+  clock.now = at('2027-01-04T16:05');
+  assert.equal((await mc.call('POST', `/api/players/${id}/approve`, {})).status, 200);
+  assert.equal((await mc.call('POST', `/api/players/${id}/decline`, {})).status, 409, 'members cannot be declined');
+  const p = await client('new1', '');
+  assert.equal(p.login.data.mustChange, false);
+  assert.equal((await checkin(p, sid)).data.status, 'present');
+  await signup({ indexNo: 'new2' });
+  const other = (await db.get("SELECT id FROM users WHERE index_no = 'new2'")).id;
+  assert.equal((await mc.call('POST', `/api/players/${other}/decline`, {})).status, 200);
+  assert.equal((await client('new2', '')).login.status, 401);
+});
+
+test('many players can check in at the same moment', async (t) => {
+  const { clock, client, admin, sid } = await setup(t);
+  const list = Array.from({ length: 30 }, (_, i) => ({ indexNo: `p${i}`, name: `Player ${i}` }));
+  assert.equal((await admin.call('POST', '/api/players', { squad: 'men', players: list })).status, 200);
+  clock.now = at('2027-01-04T16:05');
+  const clients = await Promise.all(list.map((p) => client(p.indexNo, '')));
+  const results = await Promise.all(clients.flatMap((c) => [checkin(c, sid), checkin(c, sid)])); // each taps twice
+  assert.ok(results.every((r) => r.status === 200 && r.data.status === 'present'));
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM attendance WHERE source = 'self'")).n, 30);
+});
+
+test('visitors see times but no people or coordinates; files are cached', async (t) => {
+  const { base } = await setup(t);
+  const r = await (await fetch(`${base}/api/public`)).json();
+  assert.deepEqual(Object.keys(r.next).sort(), ['ends_at', 'squad', 'starts_at', 'venue']);
+  assert.deepEqual(Object.keys(r.weekly[0]).sort(), ['end_min', 'squad', 'start_min', 'venue', 'weekday']);
+  const page = await fetch(`${base}/app.js`);
+  assert.equal(page.headers.get('content-encoding'), 'gzip');
+  assert.equal((await fetch(`${base}/app.js`, { headers: { 'if-none-match': page.headers.get('etag') } })).status, 304);
+});
+
+test('editing weekly and single practices', async (t) => {
+  const { clock, client, admin, sid, slot, ids } = await setup(t);
+  const weekly = (await admin.call('GET', '/api/schedule')).data.weekly[0];
+  const session = (date) => db.get('SELECT * FROM sessions WHERE date = ?', date);
+  const edit = (c, id, b) => c.call('PUT', `/api/sessions/${id}`, { ...slot, ...b });
+  assert.equal((await edit(admin, sid, { start: '16:30', end: '19:00', note: 'Bring water' })).status, 200);
+  assert.equal((await session('2027-01-04')).ends_at, at('2027-01-04T19:00'));
+  // A weekly change moves next week but keeps the date that was changed on its own.
+  assert.equal((await admin.call('PUT', `/api/schedule/${weekly.id}`, { ...slot, start: '17:00', end: '20:00' })).status, 200);
+  assert.equal((await session('2027-01-04')).starts_at, at('2027-01-04T16:30'));
+  assert.equal((await session('2027-01-11')).starts_at, at('2027-01-11T17:00'));
+  assert.equal((await admin.call('PUT', `/api/schedule/${weekly.id}`, { ...slot, weekday: 2 })).status, 200);
+  await admin.call('GET', '/api/me');
+  assert.equal(await session('2027-01-11'), undefined);
+  assert.ok(await session('2027-01-12'));
+  const m1 = await client('m1');
+  assert.equal((await edit(m1, sid, {})).status, 403);
+  clock.now = at('2027-01-04T17:00');
+  assert.equal((await m1.call('GET', '/api/home')).data.upcoming[0].note, 'Bring water');
+  assert.equal((await edit(admin, sid, { start: '17:30', end: '19:00' })).status, 409, 'start is fixed once practice begins');
+  assert.equal((await edit(admin, sid, { start: '16:30', end: '16:50' })).status, 400);
+  assert.equal((await edit(admin, sid, { start: '16:30', end: '20:00' })).status, 200, 'practice can be extended');
+  clock.now = at('2027-01-04T20:01');
+  assert.equal((await edit(admin, sid, { start: '16:30', end: '22:00' })).status, 409);
+  assert.ok(ids.m1);
+});
+
+test('profile details and photos', async (t) => {
+  const { client, admin, ids, base } = await setup(t);
+  const [m1, m2, mc, wc] = [await client('m1'), await client('m2'), await client('mc'), await client('wc')];
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2000, 7)]).toString('base64');
+  assert.equal((await m1.call('PUT', '/api/profile', { batch: 'Engineering 21', hand: 'left', role: 'admin' })).data.role, 'player');
+  assert.equal((await m1.call('PUT', '/api/profile', { hand: 'both' })).status, 400);
+  assert.equal((await m1.call('POST', '/api/photo', { data: Buffer.from('<svg onload=alert(1)>'.repeat(20)).toString('base64') })).status, 400);
+  assert.equal((await m1.call('POST', '/api/photo', { data: 'A'.repeat(400_000) })).status, 413);
+  assert.ok((await m1.call('POST', '/api/photo', { data: jpeg })).data.photo_at);
+  const see = async (c) => (await c.call('GET', `/api/photos/${ids.m1}`)).status;
+  assert.deepEqual([await see(m1), await see(mc), await see(admin), await see(m2), await see(wc)], [200, 200, 200, 404, 404]);
+  assert.equal((await fetch(`${base}/api/photos/${ids.m1}`)).status, 401);
+  assert.equal((await wc.call('DELETE', `/api/players/${ids.m1}/photo`)).status, 403);
+  assert.equal((await mc.call('DELETE', `/api/players/${ids.m1}/photo`)).status, 200);
+  assert.equal(await see(m1), 404);
+});
+
+test('a new club database gets the real timetable once', async (t) => {
+  const { admin } = await setup(t);
+  assert.equal(await seedClub(db), false, 'never added on top of existing data');
+  await db.run('TRUNCATE venues CASCADE');
+  assert.equal(await seedClub(db), true);
+  const { weekly } = (await admin.call('GET', '/api/schedule')).data;
+  assert.deepEqual(weekly.map((w) => [w.weekday, w.start_min, w.end_min, w.squad, w.grace_min]),
+    [[1, 990, 1320, 'both', 150], [3, 990, 1320, 'both', 150], [5, 1080, 1320, 'both', 150], [6, 540, 720, 'both', 150]]);
+});
