@@ -82,9 +82,13 @@ Any host that runs Node works with `npm start`.
 - **Skip a date:** open it and choose Cancel this practice. It will not count in anyone's attendance.
 - **Extra practice:** Schedule, Add a practice, One time only.
 
+## Team page
+
+Everyone signed in can see the captains, vice-captains and team manager, with their photo, faculty and batch, and phone number if one was added. An admin sets the position under Players: open the player and choose a team position. Vice-captain and team manager are titles only. Captains are chosen with **Make captain**, which does give access.
+
 ## Photos
 
-Players can add a profile photo, their faculty and batch, and playing hand. Photos are shrunk on the phone and stored in the database. Only the player, their captain and admins can see them, and captains and admins can remove them.
+Players can add a profile photo, their faculty and batch, and playing hand. Photos are shrunk on the phone and stored in the database. Only the player, their captain and admins can see them, except that everyone sees the photos on the Team page. Players can remove their own, and captains and admins can remove them.
 
 ## Limits to know about
 
