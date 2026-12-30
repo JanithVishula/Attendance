@@ -1,0 +1,22 @@
+{
+  "name": "mora-tt-attendance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Attendance for University of Moratuwa table tennis practices",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "demo": "node server/demo.js",
+    "create-admin": "node --env-file-if-exists=.env server/create-admin.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4"
+  }
+}
