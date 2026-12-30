@@ -696,13 +696,18 @@ async function registerPage(id, squad) {
 
 async function teamPage() {
   const people = await load('/team');
+  // Order: men's captain, women's captain, men's vice-captain, women's vice-captain, manager.
+  const isCaptain = (p) => p.role === 'captain' || p.post === 'captain';
+  const both = (is) => ['men', 'women'].flatMap((s) => people.filter((p) => p.squad === s && is(p)).map((p) => [p, SQUAD[s]]));
   const group = (title, list, empty) => h('section', { class: 'stack' }, h('h2', {}, title),
-    list.length ? h('ul', { class: 'list' }, list.map((p) => h('li', { class: 'item person' }, avatar(p, true),
-      h('div', {}, h('b', {}, p.name), h('small', { class: 'post' }, postsOf(p)), p.batch && h('small', {}, p.batch),
+    list.length ? h('ul', { class: 'list' }, list.map(([p, detail]) => h('li', { class: 'item person' }, avatar(p, true),
+      h('div', {}, h('b', {}, p.name), h('small', { class: 'post' }, detail), p.batch && h('small', {}, p.batch),
         p.phone && h('a', { href: `tel:${p.phone.replace(/[^+\d]/g, '')}` }, p.phone)))))
       : h('p', { class: 'card soft' }, empty));
-  const squad = (s) => group(SQUAD[s], people.filter((p) => p.squad === s && (p.role === 'captain' || ['captain', 'vice_captain'].includes(p.post))), 'No captain chosen yet.');
-  return page('Team', null, h('div', { class: 'split' }, group('Management', people.filter((p) => p.post === 'manager'), 'No team manager chosen yet.'), squad('men'), squad('women')));
+  return page('Team', null, h('div', { class: 'split' },
+    group('Captains', both(isCaptain), 'No captains chosen yet.'),
+    group('Vice-captains', both((p) => !isCaptain(p) && p.post === 'vice_captain'), 'No vice-captains chosen yet.'),
+    group('Manager', people.filter((p) => p.post === 'manager').map((p) => [p, 'Team manager']), 'No team manager chosen yet.')));
 }
 
 // ---- Players ----
