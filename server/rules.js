@@ -4,7 +4,8 @@
 const OFFSET = 330 * 60_000;
 const DAY = 86_400_000;
 
-export const MAX_ACCURACY_M = 150; // reject GPS fixes vaguer than this
+export const MAX_ACCURACY_M = 100; // reject GPS fixes vaguer than this
+export const MAX_WAIT = 30_000; // finding a location takes time, so a check-in counts from the tap, up to this long ago
 export const CONFIRM_WINDOW = DAY; // captains can edit and confirm for this long after practice
 
 export const localDate = (ms) => new Date(ms + OFFSET).toISOString().slice(0, 10);

@@ -96,9 +96,16 @@ CREATE TABLE IF NOT EXISTS failures (                -- wrong sign-ins, so every
   n INTEGER NOT NULL,
   until BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS absences (                -- players saying they cannot come. The captain decides whether to excuse them
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason TEXT NOT NULL,
+  at BIGINT NOT NULL,
+  PRIMARY KEY (session_id, user_id)
+);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS batch TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS hand TEXT;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS post TEXT;                            -- 'vice_captain' or 'manager': a title only, it gives no extra access
+ALTER TABLE users ADD COLUMN IF NOT EXISTS post TEXT;                            -- 'captain', 'vice_captain' or 'manager': a title only, it gives no extra access
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;                           -- shown to the whole team for captains and people with a post
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS note TEXT;                         -- message to players
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS custom INTEGER NOT NULL DEFAULT 0; -- 1 once edited on its own

@@ -18,6 +18,7 @@ function h(tag, props = {}, ...children) {
 
 async function api(method, path, body) {
   let res;
+  const sent = Date.now();
   try {
     res = await fetch(`/api${path}`, {
       method,
@@ -33,7 +34,7 @@ async function api(method, path, body) {
     throw Object.assign(new Error(data.error ?? 'Something went wrong. Try again.'), { code: data.code });
   }
   if (method !== 'GET') cache.clear();
-  if (data.now) clockOffset = data.now - Date.now();
+  if (data.now) clockOffset = data.now - (sent + Date.now()) / 2; // the server read its clock about halfway through
   return data;
 }
 
@@ -54,12 +55,19 @@ const clockTime = fmt({ hour: 'numeric', minute: '2-digit', hour12: true });
 const time = (ms) => clockTime(ms).replace(/\s/, '\u00a0'); // keep "4:05 pm" on one line
 const day = fmt({ weekday: 'long', day: 'numeric', month: 'long' });
 const shortDay = fmt({ weekday: 'short', day: 'numeric', month: 'short' });
+/** "2 hr 5 min", "12 min", or "40 sec" in the last minute. */
+const duration = (ms) => {
+  if (ms < 60_000) return `${Math.max(0, Math.ceil(ms / 1000))} sec`;
+  const m = Math.floor(ms / 60_000);
+  return [m >= 60 && `${Math.floor(m / 60)} hr`, m % 60 && `${m % 60} min`].filter(Boolean).join(' ');
+};
+const sinceStart = (at, start) => (Math.abs(at - start) < 60_000 ? 'as practice started' : `${duration(Math.abs(at - start))} ${at < start ? 'before' : 'after'} the start`);
 const isoDay = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(ms);
 const minutes = (m) => time(Date.UTC(2026, 0, 1, 0, m) - 330 * 60_000);
-const SQUAD = { men: "Men's squad", women: "Women's squad", both: 'Both squads' };
+const SQUAD = { men: "Men's team", women: "Women's team", both: 'Both teams' };
 const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 const hhmmOf = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-const POST = { vice_captain: 'Vice-captain', manager: 'Team manager' };
+const POST = { captain: 'Captain', vice_captain: 'Vice-captain', manager: 'Team manager' };
 const postsOf = (p) => [p.role === 'captain' && 'Captain', POST[p.post]].filter(Boolean).join(', ');
 const HAND = { right: 'Right-handed', left: 'Left-handed' };
 const STATUS = { present: 'Present', late: 'Late', absent: 'Absent', excused: 'Excused' };
@@ -72,31 +80,37 @@ function toast(message) {
   toastTimer = setTimeout(() => { $toast.textContent = ''; }, 3500);
 }
 
-/** Read GPS and keep the most accurate fix. Stops early once it is good enough, or after 4 seconds if it is usable. */
-function locate(goodEnough = 30, usable = 100) {
+/**
+ * Read the phone's position. Takes several readings and averages the best ones, because the first is often rough.
+ * Stops at once when accurate to `good` metres, after `settle` ms when within `usable` metres, and always at `limit` ms.
+ */
+function locate({ good = 15, usable = 50, settle = 7000, limit = 20_000, onReading } = {}) {
   return new Promise((resolve, reject) => {
     if (!window.isSecureContext || !navigator.geolocation) {
       reject(new Error('Location only works when this site is opened over https.'));
       return;
     }
-    let best = null;
+    const readings = [];
+    const accuracy = () => Math.min(...readings.map((r) => r.accuracy));
     const finish = (err) => {
       navigator.geolocation.clearWatch(watch);
       clearTimeout(timer);
       clearTimeout(early);
-      if (best) resolve(best);
-      else reject(err ?? new Error('Your phone could not find its location. Turn on location, step near a door or window, and try again.'));
+      if (!readings.length) return reject(err ?? new Error('Your phone could not find its location. Turn on location, step near a door or window, and try again.'));
+      const near = readings.filter((r) => r.accuracy <= accuracy() * 1.5);
+      const weigh = (key) => near.reduce((n, r) => n + r[key] / r.accuracy ** 2, 0) / near.reduce((n, r) => n + 1 / r.accuracy ** 2, 0);
+      resolve({ lat: weigh('lat'), lon: weigh('lon'), accuracy: accuracy() });
     };
-    const timer = setTimeout(() => finish(), 15_000);
     let settled = false;
-    const early = setTimeout(() => { settled = true; if (best?.accuracy <= usable) finish(); }, 4000);
+    const timer = setTimeout(() => finish(), limit);
+    const early = setTimeout(() => { settled = true; if (accuracy() <= usable) finish(); }, settle);
     const watch = navigator.geolocation.watchPosition(({ coords }) => {
-      const fix = { lat: coords.latitude, lon: coords.longitude, accuracy: coords.accuracy };
-      if (!best || fix.accuracy < best.accuracy) best = fix;
-      if (best.accuracy <= goodEnough || (settled && best.accuracy <= usable)) finish();
+      readings.push({ lat: coords.latitude, lon: coords.longitude, accuracy: Math.max(1, coords.accuracy) });
+      onReading?.(Math.round(accuracy()));
+      if (accuracy() <= good || (settled && accuracy() <= usable)) finish();
     }, (e) => {
       if (e.code === 1) finish(new Error('Location is blocked. Allow location for this site in your browser settings, then try again.'));
-    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15_000 });
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: limit });
   });
 }
 
@@ -322,7 +336,7 @@ async function homePage() {
     panel.replaceChildren(h('h2', {}, 'Create an account'), form({ class: 'stack' }, [
       field('Index number', h('input', { name: 'indexNo', autocapitalize: 'characters', maxlength: 20, required: true })),
       field('Full name', h('input', { name: 'name', autocomplete: 'name', maxlength: 80, required: true })),
-      field('Squad', h('select', { name: 'squad', required: true }, h('option', { value: '' }, 'Choose your squad'),
+      field('Team', h('select', { name: 'squad', required: true }, h('option', { value: '' }, 'Choose your team'),
         ['men', 'women'].map((k) => h('option', { value: k }, SQUAD[k])))),
     ], 'Create account', async (v) => {
       await api('POST', '/signup', v);
@@ -339,14 +353,15 @@ async function homePage() {
     h('div', { class: 'intro' },
       h('img', { class: 'logo', src: '/logo/mora-tt.png', alt: 'Mora Table Tennis', width: 200, height: 109 }),
       h('h1', {}, 'Practice attendance'),
-      h('p', {}, 'For the University of Moratuwa men’s and women’s table tennis squads'),
+      h('p', {}, 'For the University of Moratuwa men’s and women’s table tennis teams')),
+    panel,
+    h('div', { class: 'intro' },
       next && h('div', { class: 'next' }, h('span', {}, on ? 'On now' : 'Next practice'),
         h('b', {}, on ? `Until ${time(next.ends_at)}` : `${shortDay(next.starts_at)}, ${time(next.starts_at)}`),
         h('span', {}, `${SQUAD[next.squad]}, ${next.venue}`)),
       info?.weekly.length > 0 && h('details', { class: 'times' }, h('summary', {}, 'Weekly practice times'), h('ul', {}, info.weekly.map((k) =>
         h('li', {}, h('b', {}, DAYS[k.weekday]), h('span', {}, `${minutes(k.start_min)} to ${minutes(k.end_min)}`), h('span', {}, SQUAD[k.squad]))))),
-      !info && h('p', {}, 'Could not load practice times. Check your internet and refresh.')),
-    panel));
+      !info && h('p', {}, 'Could not load practice times. Check your internet and refresh.'))));
 }
 
 function passwordFields() {
@@ -399,13 +414,30 @@ function morePage() {
 
 // ---- Check in ----
 
+/** Lets a player say why they cannot come to a practice, change it, or take it back. */
+function absenceDialog(s) {
+  const finish = async (message) => { d.close(); toast(message); await render(); };
+  const d = dialog('Can’t come to practice', form({ class: 'stack' }, [
+    h('p', { class: 'soft' }, `${day(s.starts_at)}, ${time(s.starts_at)}. Your captain sees the reason and decides whether to excuse you.`),
+    field('Reason', h('input', { name: 'reason', maxlength: 200, required: true, value: s.reason ?? '', placeholder: 'Exam, ill, travelling home' })),
+  ], s.reason ? 'Save reason' : 'Send reason', async (v) => { await api('POST', `/sessions/${s.id}/absence`, v); await finish('Your captain can see your reason'); }),
+  s.reason && h('button', { onclick: async () => {
+    try { await api('DELETE', `/sessions/${s.id}/absence`); await finish('Reason removed'); } catch (e) { toast(e.message); }
+  } }, 'I can come after all'));
+}
+/** The player's own reason with a way to change it, or a way to give one. */
+const absence = (s) => (s.cancelled || ['present', 'late'].includes(s.status) ? '' : h('div', { class: 'absence' },
+  s.reason && h('small', { class: 'say' }, `You said you can’t come: ${s.reason}`),
+  h('button', { class: 'plain', 'aria-label': `${s.reason ? 'Change reason' : 'Can’t come'}, ${shortDay(s.starts_at)}`, onclick: () => absenceDialog(s) }, s.reason ? 'Change' : 'Can’t come?')));
+
 const upcomingItem = (s) => h('li', { class: 'item' }, dateBlock(s.starts_at),
   h('div', {}, h('b', {}, `${time(s.starts_at)} to ${time(s.ends_at)}`), h('small', {}, s.venue), !s.cancelled && s.note && h('small', { class: 'say' }, s.note),
-    s.cancelled ? h('small', { class: 'flag' }, `Cancelled: ${s.cancel_note}`) : ''),
+    s.cancelled ? h('small', { class: 'flag' }, `Cancelled: ${s.cancel_note}`) : '', absence(s)),
   s.cancelled ? h('span', { class: 'status absent' }, 'Cancelled') : s.status && statusText(s.status));
 const historyItem = (a) => h('li', { class: 'item' }, dateBlock(a.starts_at),
   h('div', {}, h('b', {}, `${time(a.starts_at)} practice`),
     h('small', {}, a.source === 'self' ? `Checked in at ${time(a.marked_at)}` : a.note ? `Captain: ${a.note}` : 'No check-in'),
+    a.source !== 'self' && a.reason && h('small', {}, `Your reason: ${a.reason}`),
     !a.confirmed_at && h('small', {}, 'Not confirmed by captain yet')), statusText(a.status));
 function totals(history) {
   const n = (k) => history.filter((a) => a.status === k).length;
@@ -427,6 +459,7 @@ async function checkInPage() {
     const bar = h('div', { class: 'progress', 'aria-hidden': 'true' }, h('i', {}), h('i', {}));
     const when = h('p', { class: 'soft' }, `${day(next.starts_at)}, ${time(next.starts_at)} to ${time(next.ends_at)}`, h('br'), next.venue, h('br'), directions(next));
     let locating = false;
+    const left = h('p', { class: 'left' });
     // Everything that depends on the time is filled in here, once a second.
     card.tick = () => {
       const now = serverNow();
@@ -438,6 +471,8 @@ async function checkInPage() {
       if (checkedIn) heading.textContent = next.status === 'late' ? 'Checked in late' : 'Checked in on time';
       else if (now >= next.ends_at) heading.textContent = 'Practice has ended';
       else heading.textContent = started ? 'Not checked in yet' : isoDay(next.starts_at) === isoDay(now) ? 'Practice today' : 'Next practice';
+      left.textContent = checkedIn || now >= next.ends_at ? '' : !started ? (next.starts_at - now < 86_400_000 ? `Starts in ${duration(next.starts_at - now)}` : '')
+        : now <= next.late_at ? `${duration(next.late_at - now)} left to be on time` : `You will be marked late. Check-in closes in ${duration(next.ends_at - now)}`;
       if (locating || checkedIn) return;
       const open = now >= next.opens_at && now < next.ends_at;
       button.disabled = !open;
@@ -445,13 +480,14 @@ async function checkInPage() {
         : `Check-in opens ${isoDay(next.opens_at) === isoDay(now) ? 'at' : `${shortDay(next.opens_at)},`} ${time(next.opens_at)}`;
     };
     button.addEventListener('click', async () => {
+      const tapped = performance.now(); // finding the location takes a while, so the server counts from the tap
       locating = true;
       card.dataset.busy = '1';
       button.disabled = true;
       button.textContent = 'Finding your location';
       error.textContent = '';
       try {
-        await api('POST', `/sessions/${next.id}/checkin`, await locate());
+        await api('POST', `/sessions/${next.id}/checkin`, { ...await locate({ onReading: (m) => { button.textContent = `Finding your location, within ${m} m`; } }), waited: Math.round(performance.now() - tapped) });
         await render();
       } catch (e) { error.textContent = e.message; }
       locating = false;
@@ -464,10 +500,10 @@ async function checkInPage() {
       card.append(h('div', { class: 'clock' }, bar, h('div', { class: 'ends' },
         h('span', {}, `On time until ${time(next.late_at)}`), h('span', {}, `Late until ${time(next.ends_at)}`))));
     }
-    if (checkedIn) card.append(h('p', {}, next.source === 'self' ? `You checked in at ${time(next.marked_at)}. Your captain confirms the register after practice.` : 'Your captain marked you in.'));
+    if (checkedIn) card.append(h('p', {}, next.source === 'self' ? `You checked in at ${time(next.marked_at)}, ${sinceStart(next.marked_at, next.starts_at)}. Your captain confirms the register after practice.` : 'Your captain marked you in.'));
     else {
       if (next.status === 'excused') card.append(h('p', {}, 'Your captain has excused you. You can still check in if you come.'));
-      card.append(button, error, h('p', { class: 'soft small' }, await locationHint()));
+      card.append(left, button, error, absence(next), h('p', { class: 'soft small' }, await locationHint()));
     }
   } else {
     card.append(h('h2', {}, 'No practice scheduled'), h('p', { class: 'soft' }, 'Practices appear here once your captain adds them.'));
@@ -570,7 +606,8 @@ async function practicesPage(id, squad) {
         dateBlock(s.starts_at), h('div', {}, h('b', {}, `${time(s.starts_at)} to ${time(s.ends_at)}`),
           h('small', {}, `${me.role === 'admin' ? `${SQUAD[s.squad]}, ` : ''}${s.venue}`),
           !s.cancelled && s.note && h('small', { class: 'say' }, s.note),
-          s.cancelled ? h('small', { class: 'flag' }, `Cancelled: ${s.cancel_note}`) : countText(s.counts) && h('small', {}, countText(s.counts))),
+          s.cancelled ? h('small', { class: 'flag' }, `Cancelled: ${s.cancel_note}`) : countText(s.counts) && h('small', {}, countText(s.counts)),
+          !s.cancelled && !s.confirmed && s.away > 0 && h('small', { class: 'say' }, `${s.away} can’t come`)),
         s.confirmed ? h('span', { class: 'status done' }, 'Confirmed') : title === 'Ready to confirm' ? h('span', { class: 'button' }, 'Review') : title === 'On now' ? h('span', { class: 'button' }, 'Open') : ''))))))); 
 }
 
@@ -583,12 +620,14 @@ async function registerPage(id, squad) {
 
   const detail = (p) => {
     const lines = [];
-    if (p.source === 'self') lines.push(h('small', {}, `Checked in at ${time(p.marked_at)}, ${p.distance} m away (GPS accurate to ${p.accuracy} m)`));
+    if (p.source === 'self') lines.push(h('small', {}, `Checked in at ${time(p.marked_at)}, ${sinceStart(p.marked_at, s.starts_at)}. ${p.distance} m from the hall, accurate to ${p.accuracy} m`));
+    if (p.source === 'self' && p.distance + p.accuracy > s.radius) lines.push(h('small', { class: 'flag' }, 'Rough location, so make sure they are here'));
     if (p.source === 'captain') lines.push(h('small', {}, `Set by captain or admin: ${p.note}`));
     if (p.sharedWith.length) lines.push(h('small', { class: 'flag' }, `Same phone as ${p.sharedWith.join(', ')}`));
     if (p.refused_m && !['present', 'late'].includes(p.status)) {
       lines.push(h('small', { class: 'flag' }, `Tried to check in from ${p.refused_m >= 1000 ? `${(p.refused_m / 1000).toFixed(1)} km` : `${p.refused_m} m`} away`));
     }
+    if (p.reason && !['present', 'late'].includes(p.status)) lines.push(h('small', { class: 'say' }, `Can’t come: ${p.reason}`));
     return lines;
   };
 
@@ -596,8 +635,8 @@ async function registerPage(id, squad) {
     const d = dialog(p.name, form({ class: 'stack' }, [
       !started && h('p', { class: 'soft' }, 'Before practice starts you can only excuse a player.'),
       h('div', { class: 'choices', role: 'radiogroup', 'aria-label': 'Attendance' }, Object.entries(STATUS).map(([k, label]) =>
-        h('label', {}, h('input', { type: 'radio', name: 'status', value: k, required: true, checked: p.status === k, disabled: !started && k !== 'excused' }), h('span', {}, label)))),
-      field('Reason', h('input', { name: 'note', maxlength: 200, required: true, placeholder: 'Phone battery died, exam, left early' })),
+        h('label', {}, h('input', { type: 'radio', name: 'status', value: k, required: true, checked: p.reason && [null, 'absent'].includes(p.status) ? k === 'excused' : p.status === k, disabled: !started && k !== 'excused' }), h('span', {}, label)))),
+      field('Reason', h('input', { name: 'note', maxlength: 200, required: true, value: p.reason ?? '', placeholder: 'Phone battery died, exam, left early' })),
     ], 'Save', async (v) => {
       await api('PUT', `/sessions/${id}/attendance/${p.id}`, v);
       d.close();
@@ -620,7 +659,7 @@ async function registerPage(id, squad) {
 
   const cancel = () => {
     const d = dialog('Cancel this practice', form({ class: 'stack' }, [
-      h('p', {}, s.squad === 'both' ? 'This cancels it for both squads. It will not count in anyone’s attendance.' : 'It will not count in anyone’s attendance.'),
+      h('p', {}, s.squad === 'both' ? 'This cancels it for both teams. It will not count in anyone’s attendance.' : 'It will not count in anyone’s attendance.'),
       field('Reason players will see', h('input', { name: 'note', maxlength: 200, required: true })),
     ], 'Cancel practice', async (v) => { await api('POST', `/sessions/${id}/cancel`, v); d.close(); toast('Practice cancelled'); await render(); }));
   };
@@ -647,7 +686,7 @@ async function registerPage(id, squad) {
         ? h('ul', { class: 'list multi' }, r.players.map((p) => h('li', {}, h('button', { class: 'item', disabled: !!r.locked, onclick: () => edit(p) }, avatar(p),
           h('div', {}, h('b', {}, p.name), h('small', {}, p.index_no), detail(p)),
           p.status ? statusText(p.status) : h('span', { class: 'soft' }, started ? 'Not in yet' : '')))))
-        : h('p', { class: 'soft' }, 'No players in this squad yet. Add them under Players.')),
+        : h('p', { class: 'soft' }, 'No players in this team yet. Add them under Players.')),
     !r.locked && h('div', { class: 'row' }, !ended && h('button', { onclick: change }, 'Change this practice'), h('button', { class: 'danger', onclick: cancel }, 'Cancel this practice')),
     ended && !r.locked && h('div', { class: 'bar' }, h('button', { class: 'main', onclick: act('confirm', { squad: r.squad }, 'Register confirmed') },
       `Confirm register: ${inCount} attended, ${r.players.length - inCount} did not`)));
@@ -662,7 +701,7 @@ async function teamPage() {
       h('div', {}, h('b', {}, p.name), h('small', { class: 'post' }, postsOf(p)), p.batch && h('small', {}, p.batch),
         p.phone && h('a', { href: `tel:${p.phone.replace(/[^+\d]/g, '')}` }, p.phone)))))
       : h('p', { class: 'card soft' }, empty));
-  const squad = (s) => group(SQUAD[s], people.filter((p) => p.squad === s && (p.role === 'captain' || p.post === 'vice_captain')), 'No captain chosen yet.');
+  const squad = (s) => group(SQUAD[s], people.filter((p) => p.squad === s && (p.role === 'captain' || ['captain', 'vice_captain'].includes(p.post))), 'No captain chosen yet.');
   return page('Team', null, h('div', { class: 'split' }, group('Management', people.filter((p) => p.post === 'manager'), 'No team manager chosen yet.'), squad('men'), squad('women')));
 }
 
@@ -692,7 +731,7 @@ async function playersPage() {
     };
     const d = dialog(p.name, p.photo_at && avatar(p, true), h('p', { class: 'soft' }, [p.index_no, SQUAD[p.squad].toLowerCase(), p.batch, HAND[p.hand]?.toLowerCase()].filter(Boolean).join(', ')),
       me.role === 'admin' && form({ class: 'stack' }, [
-        field('Team position', select('post', [['', 'None'], ...Object.entries(POST).filter(([k]) => p.role !== 'captain' || k !== 'vice_captain')], p.post ?? ''), 'A title on the Team page. It gives no extra access'),
+        field('Team position', select('post', [['', 'None'], ...Object.entries(POST).filter(([k]) => p.role !== 'captain' || k === 'manager')], p.post ?? ''), 'A title on the Team page. It gives no extra access. To let someone confirm registers, use Make captain'),
         field('Phone number (optional)', h('input', { name: 'phone', type: 'tel', maxlength: 20, value: p.phone ?? '' }), 'The team sees it only for captains and people with a position'),
       ], 'Save position', async (v) => { await api('PUT', `/players/${p.id}`, v); d.close(); toast('Position saved'); await render(); }),
       canEdit && p.photo_at && h('button', { onclick: async () => {
@@ -717,7 +756,7 @@ async function playersPage() {
           h('button', { class: 'main', 'aria-label': `Approve ${p.name}`, onclick: decide(p, 'approve', `${p.name} approved`) }, 'Approve'),
           h('button', { class: 'danger', 'aria-label': `Decline ${p.name}`, onclick: decide(p, 'decline', `${p.name} declined`) }, 'Decline')))))),
     h('details', { open: players.length < 2 }, h('summary', {}, 'Add players'), form({ class: 'stack' }, [
-      mySquads().length > 1 && field('Squad', select('squad', mySquads().map((s) => [s, SQUAD[s]]))),
+      mySquads().length > 1 && field('Team', select('squad', mySquads().map((s) => [s, SQUAD[s]]))),
       field('Players', h('textarea', { name: 'list', rows: 5, required: true, placeholder: '210123A, Nimal Perera\n210456B, Kasun Silva' }), 'One per line: index number, name. They can sign in straight away.'),
     ], 'Add players', async (v) => {
       const list = v.list.split('\n').filter((l) => l.trim()).map((l) => {
@@ -758,9 +797,9 @@ async function schedulePage() {
     const status = h('p', { class: 'soft small', role: 'status' }, 'Best done with a phone, standing in the middle of the hall.');
     const button = h('button', { type: 'button', onclick: async () => {
       button.disabled = true;
-      status.textContent = 'Finding your location. This can take 15 seconds.';
+      status.textContent = 'Finding your location. Stand still, this can take 25 seconds.';
       try {
-        const fix = await locate(10, 25);
+        const fix = await locate({ good: 5, usable: 20, settle: 15_000, limit: 25_000, onReading: (m) => { status.textContent = `Stand still. Accurate to ${m} m so far.`; } });
         if (fix.accuracy > 50) throw new Error(`Location is only accurate to ${Math.round(fix.accuracy)} m. Use a phone, near a door or window, and try again.`);
         spot = fix;
         pasted.value = `${fix.lat.toFixed(6)}, ${fix.lon.toFixed(6)}`;
@@ -793,7 +832,7 @@ async function schedulePage() {
       : field('Date', h('input', { name: 'date', type: 'date', min: isoDay(serverNow()), required: true })));
     repeat.addEventListener('change', showWhen);
     showWhen();
-    return form({ class: 'stack' }, [when, field('Squad', select('squad', squads, 'both')), ...practiceFields(venues)], 'Add practice', async (v) => {
+    return form({ class: 'stack' }, [when, field('Team', select('squad', squads, 'both')), ...practiceFields(venues)], 'Add practice', async (v) => {
       await api('POST', v.repeat === 'weekly' ? '/schedule' : '/sessions', practiceBody(v));
       toast('Practice added');
       await render();
@@ -802,7 +841,7 @@ async function schedulePage() {
   const editWeekly = (s) => {
     const d = dialog('Change weekly practice', form({ class: 'stack' }, [
       h('p', { class: 'soft' }, 'Changes every upcoming practice in this slot. Past ones, and dates you changed on their own, stay the same.'),
-      dayField(s.weekday), field('Squad', select('squad', squads, s.squad)),
+      dayField(s.weekday), field('Team', select('squad', squads, s.squad)),
       ...practiceFields(venues, { start: hhmm(s.start_min), end: hhmm(s.end_min), venueId: s.venue_id, grace: s.grace_min, openBefore: s.open_before }),
     ], 'Save changes', async (v) => { await api('PUT', `/schedule/${s.id}`, practiceBody(v)); d.close(); toast('Weekly practice changed'); await render(); }),
     h('button', { class: 'danger', onclick: () => { d.close(); removeWeekly(s); } }, 'Stop this weekly practice'));
@@ -840,7 +879,7 @@ async function reportsPage() {
   const change = (key) => (e) => { if (e.target.value) { reportFilter[key] = e.target.value; render(); } };
   return page('Reports', null,
     h('div', { class: 'fields' },
-      mySquads().length > 1 && (() => { const s = select('squad', mySquads().map((k) => [k, SQUAD[k]]), r.squad); s.addEventListener('change', change('squad')); return field('Squad', s); })(),
+      mySquads().length > 1 && (() => { const s = select('squad', mySquads().map((k) => [k, SQUAD[k]]), r.squad); s.addEventListener('change', change('squad')); return field('Team', s); })(),
       field('From', h('input', { type: 'date', value: r.from, onchange: change('from') })),
       field('To', h('input', { type: 'date', value: r.to, onchange: change('to') }))),
     h('p', {}, `${r.practices} ${r.practices === 1 ? 'practice' : 'practices'} held${r.unconfirmed ? `, ${r.unconfirmed} not confirmed by a captain` : ''}.`),
@@ -848,7 +887,7 @@ async function reportsPage() {
       h('thead', {}, h('tr', {}, ['Player', 'Attended', 'Present', 'Late', 'Absent', 'Excused'].map((t) => h('th', { scope: 'col' }, t)))),
       h('tbody', {}, r.players.map((p) => h('tr', {}, h('td', {}, p.name), h('td', {}, h('b', {}, p.percent === null ? 'n/a' : `${p.percent}%`)),
         h('td', {}, p.present), h('td', {}, p.late), h('td', {}, p.absent), h('td', {}, p.excused))))))
-      : h('p', { class: 'soft' }, 'No players in this squad yet.'),
+      : h('p', { class: 'soft' }, 'No players in this team yet.'),
     h('p', { class: 'soft small' }, 'Late counts as attended. Excused practices are left out of the percentage.'),
     h('div', {}, h('a', { class: 'button', href: `/api/report.csv?${new URLSearchParams({ squad: r.squad, from: r.from, to: r.to })}` }, 'Download for Excel')));
 }

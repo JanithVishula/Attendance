@@ -9,15 +9,16 @@ Attendance for University of Moratuwa table tennis practices. Players check in o
    - Up to the late cut-off (2.5 hours after the start by default): **Present**
    - After that, until practice ends: **Late**
    - Before or after practice, or too far away: refused
-3. When practice ends, everyone who did not check in becomes **Absent**.
-4. The squad's captain corrects any mistakes, giving a reason, and taps **Confirm register**. The register then locks.
+3. A player who cannot come taps **Can’t come?** and gives a reason. The captain sees it in the register and taps the player to excuse them. A reason alone does not excuse anyone.
+   When practice ends, everyone who did not check in and was not excused becomes **Absent**.
+4. The team's captain corrects any mistakes, giving a reason, and taps **Confirm register**. The register then locks.
    Captains have 24 hours to do this. After that, only an admin can edit or confirm it.
 
 | | Player | Captain | Admin |
 |---|---|---|---|
 | Check in, see own record | Yes | Yes | No |
-| Registers, players, reports | No | Own squad | Both squads |
-| Schedule and venues | No | Own squad and shared practices, all venues | Everything |
+| Registers, players, reports | No | Own team | Both teams |
+| Schedule and venues | No | Own team and shared practices, all venues | Everything |
 | Choose captains, reopen confirmed registers | No | No | Yes |
 
 ## Signing in
@@ -96,6 +97,8 @@ Players can add a profile photo, their faculty and batch, and playing hand. Phot
 - A determined player can fake GPS. The register flags two players using the same phone and shows refused far-away attempts, but the captain's look around the hall is the real check.
 - Location comes from the player's own phone, the same position Google Maps shows. The browser asks for permission first. It is read only at check-in, so the app cannot tell if someone leaves early. Captains can correct that.
 - Coordinates are not stored, only the distance from the venue and the GPS accuracy.
+- A location rougher than 100 m is refused. If a player might really be outside the allowed distance, the register says so, and the captain should check.
+- A check-in counts from the tap, not from when the phone finds its location (up to 30 seconds).
 
 ## Tests
 

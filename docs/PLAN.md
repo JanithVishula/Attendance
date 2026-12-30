@@ -32,8 +32,8 @@ The server decides every check-in using its own clock and the distance from the 
 | Practice changes for one date, profile photos | Built and tested |
 | Hosting with HTTPS | Ready for Vercel, not deployed yet |
 | GPS test inside the hall | To do first, once hosted |
-| Two-week trial with one squad | To do |
-| Launch with both squads | To do |
+| Two-week trial with one team | To do |
+| Launch with both teams | To do |
 
 ## Costs, checked 30 December 2026
 

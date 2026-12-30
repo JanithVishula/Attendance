@@ -15,7 +15,7 @@ test.after(() => db.close());
 /** A server with its own database and a clock the test controls. Practice: Monday 4 Jan 2027, 4 to 6 pm. */
 async function setup(t, { squad = 'both' } = {}) {
   const clock = { now: at('2027-01-03T09:00') };
-  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit, failures RESTART IDENTITY');
+  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit, failures, absences RESTART IDENTITY');
   const add = async (id, sq, role) => (await db.get('INSERT INTO users (index_no,name,squad,role,pass_hash,must_change,created_at) VALUES (?,?,?,?,?,0,?) RETURNING id',
     id, `Name ${id}`, sq, role, hash, clock.now)).id;
   const ids = { admin: await add('admin', null, 'admin'), mc: await add('mc', 'men', 'captain'), wc: await add('wc', 'women', 'captain'),
@@ -269,6 +269,45 @@ test('editing weekly and single practices', async (t) => {
   clock.now = at('2027-01-04T20:01');
   assert.equal((await edit(admin, sid, { start: '16:30', end: '22:00' })).status, 409);
   assert.ok(ids.m1);
+});
+
+test('a check-in counts from the tap, within limits', async (t) => {
+  const { clock, client, sid, db, ids } = await setup(t);
+  const [m1, m2, w1] = [await client('m1'), await client('m2'), await client('w1')];
+  clock.now = at('2027-01-04T16:10') + 12_000; // the cut-off is 16:10
+  assert.equal((await checkin(m1, sid, { ...HALL, waited: 15_000 })).data.status, 'present');
+  clock.now = at('2027-01-04T16:11');
+  assert.equal((await checkin(m2, sid, { ...HALL, waited: 3_600_000 })).data.status, 'late', 'a false wait gains 30 seconds at most');
+  clock.now = at('2027-01-04T18:00') + 5000;
+  await w1.call('GET', '/api/home'); // this marks everyone else absent
+  assert.equal((await db.get('SELECT status FROM attendance WHERE session_id = ? AND user_id = ?', sid, ids.w1)).status, 'absent');
+  assert.equal((await checkin(w1, sid)).data.code, 'closed');
+  assert.equal((await checkin(w1, sid, { ...HALL, waited: 10_000 })).data.status, 'late', 'tapped just before the end');
+});
+
+test('a player gives a reason and the captain decides', async (t) => {
+  const { clock, client, sid, ids } = await setup(t);
+  const [m1, m2, mc, wc] = [await client('m1'), await client('m2'), await client('mc'), await client('wc')];
+  const say = (c, reason) => c.call('POST', `/api/sessions/${sid}/absence`, { reason });
+  const seen = async () => (await mc.call('GET', `/api/sessions/${sid}/roster?squad=men`)).data.players.find((p) => p.id === ids.m1);
+  assert.equal((await say(m1, ' ')).status, 400);
+  assert.equal((await say(m1, 'Exam')).status, 200);
+  assert.equal((await say(m2, 'Travelling')).status, 200);
+  assert.equal((await seen()).reason, 'Exam');
+  assert.equal((await seen()).status, null, 'a reason alone changes nothing');
+  assert.equal((await m1.call('GET', '/api/home')).data.upcoming.find((s) => s.id === sid).reason, 'Exam');
+  const away = async (c, squad) => (await c.call('GET', '/api/manage/sessions')).data.items.find((s) => s.id === sid && s.squad === squad).away;
+  assert.deepEqual([await away(mc, 'men'), await away(wc, 'women')], [2, 0]);
+  assert.equal((await mc.call('PUT', `/api/sessions/${sid}/attendance/${ids.m1}`, { status: 'excused', note: 'Exam' })).status, 200);
+  assert.equal(await away(mc, 'men'), 1);
+  clock.now = at('2027-01-04T16:05');
+  assert.equal((await checkin(m2, sid)).data.status, 'present', 'they can still come');
+  assert.equal((await say(m2, 'x')).status, 409);
+  assert.equal(await away(mc, 'men'), 0);
+  assert.equal((await m1.call('DELETE', `/api/sessions/${sid}/absence`)).status, 200);
+  assert.equal((await seen()).reason, null);
+  clock.now = at('2027-01-04T18:00');
+  assert.equal((await say(m1, 'late excuse')).status, 409);
 });
 
 test('team page shows captains, vice-captains and the manager', async (t) => {

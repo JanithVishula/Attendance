@@ -53,6 +53,9 @@ for (const p of players.filter((_, i) => i % 3 !== 0)) {
   await mark(ended, p.id, 'present', 'self', base - 296 * MIN, 14, 18, `demo-${p.i}`);
   if (p.i % 2) await mark(live, p.id, 'present', 'self', base - 2 * MIN, 20, 12, 'demo-shared');
 }
+for (const [n, reason] of [['M7', 'Exam tomorrow morning'], ['W4', 'Ill']]) {
+  await db.run('INSERT INTO absences SELECT ?::int, id, ?, ?::bigint FROM users WHERE index_no = ?', live, reason, now, n);
+}
 const first = Number(process.env.PORT ?? 3000);
 const server = createApp({ db });
 let port = first;

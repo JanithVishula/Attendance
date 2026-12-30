@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { hashPassword, checkPassword, tempPassword, newToken, hashToken } from './auth.js';
 import {
-  localDate, atLocal, weekdayOf, addDays, isDate, parseTime, judgeCheckIn, CONFIRM_WINDOW, MAX_ACCURACY_M,
+  localDate, atLocal, weekdayOf, addDays, isDate, parseTime, judgeCheckIn, CONFIRM_WINDOW, MAX_ACCURACY_M, MAX_WAIT,
 } from './rules.js';
 
 const DAY = 86_400_000;
@@ -101,13 +101,13 @@ export function createApp({ db, now = Date.now }) {
     FROM sessions s JOIN venues v ON v.id = s.venue_id WHERE s.id = ?`, id) ?? fail(404, 'That practice no longer exists.');
   const managedSession = async (user, id) => {
     const s = await findSession(id);
-    if (!coversSquad(user, s.squad)) fail(403, 'That practice belongs to the other squad.');
+    if (!coversSquad(user, s.squad)) fail(403, 'That practice belongs to the other team.');
     return s;
   };
   const managedSquad = (user, session, squad) => {
     const wanted = squad ?? (session.squad === 'both' ? squadsOf(user)[0] : session.squad);
     if (!squadsOf(user).includes(wanted) || (session.squad !== 'both' && session.squad !== wanted)) {
-      fail(403, 'You can only manage your own squad.');
+      fail(403, 'You can only manage your own team.');
     }
     return wanted;
   };
@@ -129,7 +129,7 @@ export function createApp({ db, now = Date.now }) {
   const managedPlayer = async (user, id, pending = 0) => {
     const p = await get("SELECT * FROM users WHERE id = ? AND role <> 'admin'", id) ?? fail(404, 'Player not found.');
     if (user.role !== 'admin' && (p.squad !== user.squad || (p.role !== 'player' && p.id !== user.id))) {
-      fail(403, 'You can only manage players in your own squad.');
+      fail(403, 'You can only manage players in your own team.');
     }
     if (p.pending !== pending) fail(409, pending ? 'Someone has already dealt with this sign-up.' : 'Approve this player first.');
     return p;
@@ -138,8 +138,8 @@ export function createApp({ db, now = Date.now }) {
   // ---- Shared validation ----
 
   const practiceInput = async (user, b) => {
-    const squad = oneOf(b.squad, ['men', 'women', 'both'], 'Squad');
-    if (!coversSquad(user, squad)) fail(403, 'You can only schedule practices for your own squad.');
+    const squad = oneOf(b.squad, ['men', 'women', 'both'], 'Team');
+    if (!coversSquad(user, squad)) fail(403, 'You can only schedule practices for your own team.');
     const start_min = parseTime(b.start) ?? fail(400, 'Choose a start time.');
     const end_min = parseTime(b.end) ?? fail(400, 'Choose an end time.');
     if (end_min <= start_min) fail(400, 'The end time must be after the start time.');
@@ -166,7 +166,7 @@ export function createApp({ db, now = Date.now }) {
   const reportRows = async (user, q) => {
     const from = isDate(q.get('from')) ? q.get('from') : addDays(localDate(now()), -30);
     const to = isDate(q.get('to')) ? q.get('to') : localDate(now());
-    const squad = oneOf(q.get('squad') ?? squadsOf(user)[0], squadsOf(user), 'Squad');
+    const squad = oneOf(q.get('squad') ?? squadsOf(user)[0], squadsOf(user), 'Team');
     const players = (await all(`SELECT u.id, u.name, u.index_no,
         COUNT(*) FILTER (WHERE a.status = 'present') AS present, COUNT(*) FILTER (WHERE a.status = 'late') AS late,
         COUNT(*) FILTER (WHERE a.status = 'absent') AS absent, COUNT(*) FILTER (WHERE a.status = 'excused') AS excused
@@ -236,7 +236,7 @@ export function createApp({ db, now = Date.now }) {
     ['POST', '/api/signup', null, async ({ body }) => {
       const indexNo = text(body.indexNo, 'Index number', 20);
       const name = text(body.name, 'Name');
-      const squad = oneOf(body.squad, ['men', 'women'], 'Squad');
+      const squad = oneOf(body.squad, ['men', 'women'], 'Team');
       if (await get('SELECT 1 FROM users WHERE lower(index_no) = lower(?)', indexNo)) fail(409, 'That index number already has an account. Go back and sign in with it.');
       if ((await get('SELECT COUNT(*) AS n FROM users WHERE pending = 1')).n >= 200) fail(429, 'Too many sign-ups are waiting for approval. Tell your captain.');
       await run(`INSERT INTO users (index_no, name, squad, role, pass_hash, must_change, active, pending, created_at)
@@ -294,31 +294,36 @@ export function createApp({ db, now = Date.now }) {
     // Who runs the team, for everyone signed in. Index numbers stay out: for players they are all it takes to sign in.
     ['GET', '/api/team', ANY, () => all(`SELECT u.id, u.name, u.squad, u.role, u.post, u.batch, u.phone, p.at AS photo_at
       FROM users u LEFT JOIN photos p ON p.user_id = u.id
-      WHERE u.active = 1 AND u.role <> 'admin' AND (u.role = 'captain' OR u.post IS NOT NULL) ORDER BY u.role, u.post DESC, lower(u.name)`)],
+      WHERE u.active = 1 AND u.role <> 'admin' AND (u.role = 'captain' OR u.post IS NOT NULL) ORDER BY (u.role = 'captain' OR u.post = 'captain') DESC, lower(u.name)`)],
 
     // Players
     ['GET', '/api/home', ['player', 'captain'], async ({ user }) => ({
       now: now(),
       upcoming: await all(`SELECT s.id, s.opens_at, s.starts_at, s.late_at, s.ends_at, s.squad, s.cancelled, s.cancel_note, s.note,
-          v.name AS venue, v.lat, v.lon, a.status, a.source, a.marked_at
+          v.name AS venue, v.lat, v.lon, a.status, a.source, a.marked_at, ab.reason
         FROM sessions s JOIN venues v ON v.id = s.venue_id
         LEFT JOIN attendance a ON a.session_id = s.id AND a.user_id = ?
-        WHERE s.ends_at > ? AND s.squad IN (?, 'both') ORDER BY s.starts_at LIMIT 60`, user.id, now(), user.squad),
-      history: await all(`SELECT s.id, s.starts_at, a.status, a.source, a.marked_at, a.note, c.at AS confirmed_at
+        LEFT JOIN absences ab ON ab.session_id = s.id AND ab.user_id = ?
+        WHERE s.ends_at > ? AND s.squad IN (?, 'both') ORDER BY s.starts_at LIMIT 60`, user.id, user.id, now(), user.squad),
+      history: await all(`SELECT s.id, s.starts_at, a.status, a.source, a.marked_at, a.note, ab.reason, c.at AS confirmed_at
         FROM attendance a JOIN sessions s ON s.id = a.session_id
         LEFT JOIN confirmations c ON c.session_id = s.id AND c.squad = ?
+        LEFT JOIN absences ab ON ab.session_id = s.id AND ab.user_id = a.user_id
         WHERE a.user_id = ? AND s.closed = 1 AND s.cancelled = 0 ORDER BY s.starts_at DESC LIMIT 60`, user.squad, user.id),
     })],
     ['POST', '/api/sessions/:id/checkin', ['player', 'captain'], async ({ user, id, body, device }) => {
       const s = await findSession(id);
-      if (s.squad !== 'both' && s.squad !== user.squad) fail(403, 'This practice is for the other squad.');
+      if (s.squad !== 'both' && s.squad !== user.squad) fail(403, 'This practice is for the other team.');
       const { lat, lon, accuracy } = body;
       if (![lat, lon, accuracy].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || accuracy < 0) {
         fail(400, 'Your phone did not send a usable location. Try again.');
       }
       const existing = await get('SELECT * FROM attendance WHERE session_id = ? AND user_id = ?', s.id, user.id);
       if (existing && ['present', 'late'].includes(existing.status)) return { status: existing.status, markedAt: existing.marked_at };
-      const verdict = judgeCheckIn({ session: s, venue: s, fix: { lat, lon, accuracy }, now: now() });
+      // The phone says how long it waited, never what time it is. The limit keeps a false answer worth very little.
+      const waited = Number.isFinite(body.waited) ? Math.min(Math.max(body.waited, 0), MAX_WAIT) : 0;
+      const at = Math.max(Math.round(now() - waited), Math.min(now(), s.opens_at));
+      const verdict = judgeCheckIn({ session: s, venue: s, fix: { lat, lon, accuracy }, now: at });
       if (!verdict.ok) {
         const { code, distance } = verdict;
         if (code === 'too_far' || code === 'inaccurate') {
@@ -330,23 +335,46 @@ export function createApp({ db, now = Date.now }) {
           too_early: `Check-in opens at ${clock(s.opens_at)}.`,
           closed: `Practice ended at ${clock(s.ends_at)}, so check-in is closed.`,
           inaccurate: `Your phone's location is only accurate to ${Math.round(accuracy)} m, and ${MAX_ACCURACY_M} m or better is needed. Turn on precise location, step near a door or window, and try again.`,
-          too_far: `You are about ${far} from ${s.venue}. Check in when you are within ${s.radius} m.`,
+          too_far: `You are about ${far} from ${s.venue}, and check-in works within ${s.radius} m. Your location was accurate to ${Math.round(accuracy)} m.`,
         }[code], { code, keep: true }); // keep: save the refusal for the captain to see
       }
-      if (existing?.status === 'absent') fail(409, 'Your captain marked you absent. Speak to them to change it.');
+      if (existing?.status === 'absent' && existing.source !== 'auto') fail(409, 'Your captain marked you absent. Speak to them to change it.');
       await run(`INSERT INTO attendance (session_id, user_id, status, source, marked_at, distance, accuracy, device)
         VALUES (?,?,?,'self',?,?,?,?)
         ON CONFLICT (session_id, user_id) DO UPDATE SET status = excluded.status, source = 'self', marked_at = excluded.marked_at,
           distance = excluded.distance, accuracy = excluded.accuracy, device = excluded.device, note = NULL, updated_by = NULL
-        WHERE attendance.status = 'excused'`, s.id, user.id, verdict.status, now(), verdict.distance, Math.round(accuracy), device);
+        WHERE attendance.status = 'excused' OR attendance.source = 'auto'`, s.id, user.id, verdict.status, at, verdict.distance, Math.round(accuracy), device);
+      await run('DELETE FROM absences WHERE session_id = ? AND user_id = ?', s.id, user.id); // they came after all
       await audit(user.id, 'check_in', { session: s.id, user: user.id, detail: verdict.status });
-      return { status: verdict.status, markedAt: now() };
+      return { status: verdict.status, markedAt: at };
+    }],
+
+    // A player says why they cannot come. This alone does not excuse them: the captain sees the reason and decides.
+    ['POST', '/api/sessions/:id/absence', ['player', 'captain'], async ({ user, id, body }) => {
+      const s = await findSession(id);
+      if (s.squad !== 'both' && s.squad !== user.squad) fail(403, 'This practice is for the other team.');
+      if (s.cancelled) fail(409, 'This practice was cancelled.');
+      if (now() >= s.ends_at) fail(409, 'This practice is over. Speak to your captain.');
+      const mark = await get('SELECT status FROM attendance WHERE session_id = ? AND user_id = ?', s.id, user.id);
+      if (['present', 'late'].includes(mark?.status)) fail(409, 'You are already checked in to this practice.');
+      await run(`INSERT INTO absences (session_id, user_id, reason, at) VALUES (?,?,?,?)
+        ON CONFLICT (session_id, user_id) DO UPDATE SET reason = excluded.reason, at = excluded.at`, s.id, user.id, text(body.reason, 'A reason', 200), now());
+      return {};
+    }],
+    ['DELETE', '/api/sessions/:id/absence', ['player', 'captain'], async ({ user, id }) => {
+      const s = await findSession(id);
+      if (now() >= s.ends_at) fail(409, 'This practice is over. Speak to your captain.');
+      await run('DELETE FROM absences WHERE session_id = ? AND user_id = ?', s.id, user.id);
+      return {};
     }],
 
     // Captains and admins: registers
     ['GET', '/api/manage/sessions', STAFF, async ({ user }) => {
       const rows = await all(`SELECT s.id, s.squad AS for_squad, s.starts_at, s.ends_at, s.cancelled, s.cancel_note, s.note, v.name AS venue,
           q.squad, c.at AS confirmed_at, cu.name AS confirmed_by,
+          (SELECT COUNT(*) FROM absences ab JOIN users au ON au.id = ab.user_id AND au.squad = q.squad AND au.active = 1
+            LEFT JOIN attendance aa ON aa.session_id = ab.session_id AND aa.user_id = ab.user_id
+            WHERE ab.session_id = s.id AND (aa.status IS NULL OR aa.source = 'auto')) AS away,
           COUNT(*) FILTER (WHERE a.status = 'present') AS present, COUNT(*) FILTER (WHERE a.status = 'late') AS late,
           COUNT(*) FILTER (WHERE a.status = 'absent') AS absent, COUNT(*) FILTER (WHERE a.status = 'excused') AS excused
         FROM sessions s JOIN venues v ON v.id = s.venue_id
@@ -358,7 +386,7 @@ export function createApp({ db, now = Date.now }) {
       const items = rows.filter((s) => squadsOf(user).includes(s.squad)).map((s) => ({
         id: s.id, squad: s.squad, shared: s.for_squad === 'both', starts_at: s.starts_at, ends_at: s.ends_at, venue: s.venue,
         cancelled: s.cancelled, cancel_note: s.cancel_note, note: s.note,
-        counts: { present: s.present, late: s.late, absent: s.absent, excused: s.excused },
+        counts: { present: s.present, late: s.late, absent: s.absent, excused: s.excused }, away: s.away,
         confirmed: s.confirmed_at ? { at: s.confirmed_at, by: s.confirmed_by } : null,
       }));
       const waiting = (await all('SELECT squad FROM users WHERE pending = 1')).filter((p) => squadsOf(user).includes(p.squad)).length;
@@ -393,9 +421,10 @@ export function createApp({ db, now = Date.now }) {
     ['GET', '/api/sessions/:id/roster', STAFF, async ({ user, id, query }) => {
       const s = await managedSession(user, id);
       const squad = managedSquad(user, s, query.get('squad') ?? undefined);
-      const rows = await all(`SELECT u.id, u.name, u.index_no, a.status, a.source, a.marked_at, a.distance, a.accuracy, a.note, a.device, ph.at AS photo_at,
+      const rows = await all(`SELECT u.id, u.name, u.index_no, a.status, a.source, a.marked_at, a.distance, a.accuracy, a.note, a.device, ab.reason, ph.at AS photo_at,
           (SELECT detail FROM audit WHERE session_id = $1 AND user_id = u.id AND action = 'refused_too_far' ORDER BY id DESC LIMIT 1) AS refused_m
         FROM users u LEFT JOIN attendance a ON a.session_id = $1 AND a.user_id = u.id LEFT JOIN photos ph ON ph.user_id = u.id
+          LEFT JOIN absences ab ON ab.session_id = $1 AND ab.user_id = u.id
         WHERE u.role <> 'admin' AND u.squad = $2
           AND (a.user_id IS NOT NULL OR ($3 = 0 AND u.active = 1 AND u.created_at <= $4))
         ORDER BY lower(u.name)`, s.id, squad, s.closed, s.ends_at);
@@ -405,7 +434,7 @@ export function createApp({ db, now = Date.now }) {
       return {
         now: now(), squad,
         session: { id: s.id, squad: s.squad, venue: s.venue, opens_at: s.opens_at, starts_at: s.starts_at, late_at: s.late_at,
-          ends_at: s.ends_at, cancelled: s.cancelled, cancel_note: s.cancel_note, note: s.note, venue_id: s.venue_id },
+          ends_at: s.ends_at, cancelled: s.cancelled, cancel_note: s.cancel_note, note: s.note, venue_id: s.venue_id, radius: s.radius },
         confirmed: await confirmation(s.id, squad) ?? null,
         locked: await lockReason(user, s, squad),
         players: rows.map(({ device, ...r }) => ({
@@ -483,7 +512,7 @@ export function createApp({ db, now = Date.now }) {
     }],
     ['PUT', '/api/schedule/:id', STAFF, async ({ user, id, body }) => {
       const old = await get('SELECT * FROM schedules WHERE id = ? AND active = 1', id) ?? fail(404, 'That weekly practice was removed.');
-      if (!coversSquad(user, old.squad)) fail(403, 'That practice belongs to the other squad.');
+      if (!coversSquad(user, old.squad)) fail(403, 'That practice belongs to the other team.');
       const s = await practiceInput(user, body);
       const weekday = int(body.weekday, 'Day', 0, 6);
       for (const d of upcomingDates(weekday)) if (timesFor(d, s).ends > now()) await assertNoClash(d, s, { schedule: id });
@@ -502,7 +531,7 @@ export function createApp({ db, now = Date.now }) {
     }],
     ['DELETE', '/api/schedule/:id', STAFF, async ({ user, id }) => {
       const s = await get('SELECT * FROM schedules WHERE id = ? AND active = 1', id) ?? fail(404, 'That weekly practice was already removed.');
-      if (!coversSquad(user, s.squad)) fail(403, 'That practice belongs to the other squad.');
+      if (!coversSquad(user, s.squad)) fail(403, 'That practice belongs to the other team.');
       await run('UPDATE schedules SET active = 0 WHERE id = ?', id);
       await run('DELETE FROM sessions WHERE schedule_id = ? AND opens_at > ?', id, now());
       await audit(user.id, 'remove_weekly', { detail: String(id) });
@@ -525,7 +554,7 @@ export function createApp({ db, now = Date.now }) {
       FROM users LEFT JOIN photos p ON p.user_id = id
       WHERE role <> 'admin' ORDER BY active DESC, lower(name)`)).filter((p) => squadsOf(user).includes(p.squad))],
     ['POST', '/api/players', STAFF, async ({ user, body }) => {
-      const squad = oneOf(body.squad, squadsOf(user), 'Squad');
+      const squad = oneOf(body.squad, squadsOf(user), 'Team');
       if (!Array.isArray(body.players) || !body.players.length || body.players.length > 60) fail(400, 'Add between 1 and 60 players at a time.');
       const list = body.players.map((p) => ({ indexNo: text(p?.indexNo, 'Index number', 20), name: text(p?.name, 'Name') }));
         for (const p of list) {
@@ -544,8 +573,8 @@ export function createApp({ db, now = Date.now }) {
       const role = body.role === undefined ? p.role : oneOf(body.role, ['player', 'captain'], 'Role');
       const active = body.active === undefined ? p.active : body.active ? 1 : 0;
       const name = body.name === undefined ? p.name : text(body.name, 'Name');
-      let post = body.post === undefined ? p.post : body.post ? oneOf(body.post, ['vice_captain', 'manager'], 'Team position') : null;
-      if (role === 'captain' && post === 'vice_captain') post = body.post ? fail(400, 'A captain cannot also be vice-captain.') : null;
+      let post = body.post === undefined ? p.post : body.post ? oneOf(body.post, ['captain', 'vice_captain', 'manager'], 'Team position') : null;
+      if (role === 'captain' && ['captain', 'vice_captain'].includes(post)) post = body.post ? fail(400, 'This player is already a captain.') : null;
       const phone = body.phone === undefined ? p.phone : phoneNumber(body.phone);
       const password = role === 'captain' && p.role === 'player' ? tempPassword() : null;
       const hash = password && (await hashPassword(password));

@@ -28,5 +28,5 @@ test('check-in window edges', () => {
   assert.equal(at(299).status, 'late');
   assert.equal(at(300).code, 'closed');
   assert.equal(at(150, { lat: 6.801 }).code, 'too_far');
-  assert.equal(at(150, { accuracy: 151 }).code, 'inaccurate');
+  assert.equal(at(150, { accuracy: 101 }).code, 'inaccurate');
 });
