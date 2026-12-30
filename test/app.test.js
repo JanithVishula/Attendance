@@ -4,6 +4,7 @@ import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { seedClub } from '../server/club.js';
 import { hashPassword } from '../server/auth.js';
+import { phone } from './phone.js';
 
 const at = (s) => Date.parse(`${s}:00+05:30`);
 const HALL = { lat: 6.8, lon: 79.9, accuracy: 20 };
@@ -15,7 +16,7 @@ test.after(() => db.close());
 /** A server with its own database and a clock the test controls. Practice: Monday 4 Jan 2027, 4 to 6 pm. */
 async function setup(t, { squad = 'both' } = {}) {
   const clock = { now: at('2027-01-03T09:00') };
-  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit, failures, absences RESTART IDENTITY');
+  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit, failures, absences, passkeys, challenges RESTART IDENTITY');
   const add = async (id, sq, role) => (await db.get('INSERT INTO users (index_no,name,squad,role,pass_hash,must_change,created_at) VALUES (?,?,?,?,?,0,?) RETURNING id',
     id, `Name ${id}`, sq, role, hash, clock.now)).id;
   const ids = { admin: await add('admin', null, 'admin'), mc: await add('mc', 'men', 'captain'), wc: await add('wc', 'women', 'captain'),
@@ -24,7 +25,9 @@ async function setup(t, { squad = 'both' } = {}) {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const client = async (id, password = 'password1', dev = '') => {
+  const phoneOf = new Map(); // every pretend player has one phone, used for all their sign-ins unless a test gives another
+  const client = async (id, password = 'password1', dev = '', own) => {
+    const device = own ?? phoneOf.get(id) ?? phoneOf.set(id, phone(base)).get(id);
     let cookie = dev;
     const call = async (method, path, body) => {
       const res = await fetch(base + path, { method, headers: { cookie, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
@@ -34,8 +37,10 @@ async function setup(t, { squad = 'both' } = {}) {
       try { data = JSON.parse(raw); } catch { /* CSV */ }
       return { status: res.status, data, cookie: () => cookie };
     };
-    const login = await call('POST', '/api/login', { indexNo: id, password });
-    return { call, login, dev: () => cookie.split('; ').find((c) => c.startsWith('dev=')) };
+    let login = await call('POST', '/api/login', { indexNo: id, password });
+    const ask = login.data.passkey;
+    if (ask) login = await call('POST', '/api/login', { indexNo: id, passkey: ask.set ? device.get(ask.options) : device.create(ask.options) });
+    return { device, call, login, ask, dev: () => cookie.split('; ').find((c) => c.startsWith('dev=')) };
   };
   const admin = await client('admin');
   const venue = await admin.call('POST', '/api/venues', { name: 'Hall', lat: HALL.lat, lon: HALL.lon, radius: 100 });
@@ -45,7 +50,15 @@ async function setup(t, { squad = 'both' } = {}) {
   const sid = (await db.get("SELECT id FROM sessions WHERE date = '2027-01-04'")).id;
   return { clock, db, ids, client, admin, sid, slot, base };
 }
-const checkin = (c, sid, fix = HALL) => c.call('POST', `/api/sessions/${sid}/checkin`, fix);
+const options = async (c) => (await c.call('POST', '/api/passkey/options', {})).data;
+async function checkin(c, sid, fix = HALL) {
+  let o = await options(c);
+  if (!o.set) {
+    await c.call('POST', '/api/passkey', { response: c.device.create(o.options) });
+    o = await options(c);
+  }
+  return c.call('POST', `/api/sessions/${sid}/checkin`, { ...fix, proof: c.device.get(o.options) });
+}
 
 test('check-in depends on server time and location', async (t) => {
   const { clock, client, sid, db } = await setup(t);
@@ -109,9 +122,9 @@ test('a captain rejection cannot be undone by the player', async (t) => {
 });
 
 test('roster flags a shared phone and a far-away attempt', async (t) => {
-  const { clock, client, sid, ids } = await setup(t);
+  const { clock, client, sid, ids, db } = await setup(t);
   const m1 = await client('m1');
-  const m2 = await client('m2', 'password1', m1.dev());
+  const m2 = await client('m2');
   const mc = await client('mc');
   clock.now = at('2027-01-04T16:05');
   await checkin(m2, sid, FAR);
@@ -120,6 +133,7 @@ test('roster flags a shared phone and a far-away attempt', async (t) => {
   assert.equal(roster.players.length, 3, 'men only');
   await checkin(m1, sid);
   await checkin(m2, sid);
+  await db.run("UPDATE attendance SET device = 'same'"); // normally stopped at sign-in
   roster = (await mc.call('GET', `/api/sessions/${sid}/roster`)).data;
   assert.deepEqual(roster.players.find((p) => p.id === ids.m1).sharedWith, ['Name m2']);
   assert.ok(!('device' in roster.players[0]));
@@ -271,6 +285,59 @@ test('editing weekly and single practices', async (t) => {
   assert.ok(ids.m1);
 });
 
+test('one phone, one player', async (t) => {
+  const { clock, client, sid, ids, admin, base } = await setup(t);
+  clock.now = at('2027-01-04T16:02');
+  const get = async (id) => (await (await fetch(`${base}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexNo: id }) })).json()).passkey;
+  const status = async (...args) => (await client(...args)).login.status;
+  assert.equal(await status('m1', '', '', phone(base, { unlocked: false })), 400, 'needs a fingerprint, face or lock');
+  assert.equal(await status('m1', '', '', phone('https://evil.example')), 400);
+  const m1 = await client('m1');
+  assert.equal(m1.login.status, 200);
+  assert.equal((await m1.call('GET', '/api/me')).status, 200);
+  assert.equal(await status('m1'), 200, 'any browser on the same phone');
+
+  // Someone else's phone
+  assert.equal(await status('m1', '', '', phone(base)), 401);
+  const id = (await get('m1')).options.allowCredentials[0].id;
+  const thief = phone(base);
+  assert.equal(await status('m1', '', '', { get: (o) => ({ ...thief.get(o), id, rawId: id }) }), 401, 'a phone claiming to be mine');
+  assert.equal((await fetch(`${base}/api/me`)).status, 401);
+
+  // Another player on my phone
+  const other = await client('m2', '', m1.dev());
+  assert.equal(other.login.status, 403);
+  assert.equal(other.ask, undefined);
+  assert.ok((await get('m2')).options.excludeCredentials.some((c) => c.id === id), 'the phone itself refuses too');
+  assert.equal(await status('admin', 'password1', m1.dev()), 200, 'staff use a password, on any device');
+
+  // Each answer from the phone works once, for a few minutes
+  const send = async (response) => (await fetch(`${base}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexNo: 'm1', passkey: response }) })).status;
+  const answer = m1.device.get((await get('m1')).options);
+  assert.equal(await send(answer), 200);
+  assert.equal(await send(answer), 401);
+  const old = m1.device.get((await get('m1')).options);
+  clock.now += 4 * 60_000;
+  assert.equal(await send(old), 401);
+
+  // Checking in asks the phone again
+  assert.equal((await m1.call('POST', `/api/sessions/${sid}/checkin`, HALL)).status, 403);
+  assert.equal((await checkin(m1, sid)).data.status, 'present');
+  const [mc, wc] = [await client('mc'), await client('wc')];
+  const roster = await mc.call('GET', `/api/sessions/${sid}/roster?squad=men`);
+  assert.equal(roster.data.players.find((p) => p.id === ids.m1).new_phone, true);
+
+  // A new phone, once the captain allows it
+  assert.equal((await wc.call('DELETE', `/api/players/${ids.m1}/passkey`)).status, 403);
+  assert.equal((await mc.call('DELETE', `/api/players/${ids.mc}/passkey`)).status, 403);
+  assert.equal((await mc.call('DELETE', `/api/players/${ids.m1}/passkey`)).status, 200);
+  assert.equal((await m1.call('GET', '/api/me')).status, 401, 'the old phone is signed out');
+  assert.equal(await status('m1', '', '', phone(base)), 200);
+  assert.equal(await status('m1'), 401, 'the old phone no longer works');
+  assert.equal(await status('m2', '', m1.dev()), 200, 'the old phone is free for someone else');
+  assert.equal((await admin.call('DELETE', `/api/players/${ids.mc}/passkey`)).status, 200);
+});
+
 test('a check-in counts from the tap, within limits', async (t) => {
   const { clock, client, sid, db, ids } = await setup(t);
   const [m1, m2, w1] = [await client('m1'), await client('m2'), await client('w1')];
@@ -321,6 +388,8 @@ test('team page shows captains, vice-captains and the manager', async (t) => {
   assert.equal((await put(admin, ids.m1, { post: 'manager', phone: 'javascript:1' })).status, 400);
   assert.equal((await put(admin, ids.m1, { post: 'manager', phone: '071 234 5678' })).status, 200);
   assert.equal((await put(admin, ids.m2, { post: 'vice_captain' })).status, 200);
+  await put(admin, ids.mc, { phone: '071 000 0000' });
+  assert.equal((await client('mc')).login.data.role, 'captain', 'a phone number does not get in the way of signing in');
   const team = async () => (await w1.call('GET', '/api/team')).data;
   assert.deepEqual((await team()).map((p) => [p.name, p.role, p.post]).sort(),
     [['Name m1', 'player', 'manager'], ['Name m2', 'player', 'vice_captain'], ['Name mc', 'captain', null], ['Name wc', 'captain', null]]);
