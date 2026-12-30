@@ -1,0 +1,9 @@
+{
+  "name": "Mora TT Attendance",
+  "short_name": "Mora TT",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#151d4f",
+  "theme_color": "#151d4f",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
