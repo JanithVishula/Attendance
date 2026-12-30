@@ -114,11 +114,52 @@ function locate({ good = 15, usable = 50, settle = 7000, limit = 20_000, onReadi
   });
 }
 
+// ---- The player's own phone (fingerprint, face or screen lock) ----
+
+const toBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const toText = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const canUnlock = async () => !!window.PublicKeyCredential && PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false);
+
+/** Ask the phone to set itself up, or to prove it is the one already set up. Returns the answer for the server. */
+async function askPhone(setup, request = () => api('POST', '/passkey/options', {})) {
+  const { set, options } = await request();
+  if (set === setup) throw new Error(set ? 'Your account already has a phone. If you have a new one, ask your captain to allow it.' : 'Set up your phone first, then check in.');
+  const ids = (list) => (list ?? []).map((c) => ({ ...c, id: toBytes(c.id) }));
+  const publicKey = { ...options, challenge: toBytes(options.challenge) };
+  if (setup) Object.assign(publicKey, { user: { ...options.user, id: toBytes(options.user.id) }, excludeCredentials: ids(options.excludeCredentials) });
+  else publicKey.allowCredentials = ids(options.allowCredentials);
+  let c;
+  try { c = await (setup ? navigator.credentials.create({ publicKey }) : navigator.credentials.get({ publicKey })); } catch (e) {
+    throw new Error(e.name === 'InvalidStateError' ? 'This phone belongs to another player. Use your own phone, or ask your captain to mark you present.'
+      : setup ? 'Your phone was not set up. Try again, and use your fingerprint, face or screen lock when asked.'
+        : 'Your phone could not confirm it is you. Use the phone you set up. If you have a new phone, ask your captain to allow it.');
+  }
+  const r = c.response;
+  return { id: c.id, rawId: toText(c.rawId), type: c.type, clientExtensionResults: {}, response: { clientDataJSON: toText(r.clientDataJSON),
+    ...(setup ? { attestationObject: toText(r.attestationObject) } : { authenticatorData: toText(r.authenticatorData), signature: toText(r.signature) }) } };
+}
+
+const noUnlock = 'Open this site in Chrome or Safari on your own phone, and make sure the phone has a screen lock. If it still does not work, your captain can mark you present.';
+
+/** Shown to a captain in place of Check in until they have set up their phone. Players do this when they sign in. */
+async function phoneSetup() {
+  if (!(await canUnlock())) return h('div', { class: 'notice stack' }, h('b', {}, 'This browser cannot be used to check in'), h('p', {}, noUnlock));
+  const error = h('p', { class: 'error', role: 'alert' });
+  const button = h('button', { class: 'main', onclick: async () => {
+    button.disabled = true;
+    error.textContent = '';
+    try { await api('POST', '/passkey', { response: await askPhone(true) }); toast('Your phone is ready'); await render(); } catch (e) { error.textContent = e.message; }
+    button.disabled = false;
+  } }, 'Set up this phone');
+  return h('div', { class: 'notice stack' }, h('b', {}, 'Set up your phone to check in'),
+    h('p', {}, 'Do this once, on your own phone. You will then check in with your fingerprint, face or screen lock. These stay on your phone and are never sent to us.'), error, button);
+}
+
 /** What to tell a player about location before they tap Check in. */
 async function locationHint() {
   const state = await navigator.permissions?.query({ name: 'geolocation' }).then((p) => p.state, () => null);
   if (state === 'denied') return 'Location is blocked for this site. Allow it in your browser settings, then reload this page.';
-  return `${state === 'prompt' ? 'Your phone will ask to share its location. Tap Allow. ' : ''}Uses your location once. Only your distance from the venue is saved.`;
+  return `Your phone asks for your fingerprint, face or screen lock${state === 'prompt' ? ', then to share its location. Tap Allow' : ''}. Uses your location once. Only your distance from the venue is saved.`;
 }
 const directions = (s) => h('a', { href: `https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lon}`, target: '_blank', rel: 'noopener noreferrer' }, 'Directions in Google Maps');
 
@@ -316,7 +357,12 @@ async function homePage() {
     password,
   ], 'Sign in', async (v) => {
     try {
-      me = await api('POST', '/login', v);
+      const answer = await api('POST', '/login', v);
+      if (answer.passkey) {
+        if (!(await canUnlock())) throw new Error(`This browser cannot be used to sign in. ${noUnlock}`);
+        if (!answer.passkey.set) return showPhoneSetup(v.indexNo);
+        me = await api('POST', '/login', { ...v, passkey: await askPhone(false, () => answer.passkey) });
+      } else me = answer;
     } catch (e) {
       if (e.code !== 'password') throw e;
       const first = password.hidden;
@@ -330,6 +376,16 @@ async function homePage() {
   });
   const panel = h('section', { class: 'panel' });
   document.title = 'Mora TT Attendance';
+  const showPhoneSetup = (indexNo) => {
+    panel.replaceChildren(h('h2', {}, 'Set up this phone'), form({ class: 'stack' }, [
+      h('p', {}, h('b', {}, indexNo), ' will be locked to this phone.'),
+      h('p', { class: 'soft' }, 'After this, only you can sign in on this phone, and you can sign in only here. Use your fingerprint, face or screen lock when asked. It never leaves your phone.'),
+    ], 'This is my phone', async () => {
+      me = await api('POST', '/login', { indexNo, passkey: await askPhone(true, async () => (await api('POST', '/login', { indexNo })).passkey) });
+      $app.replaceChildren();
+      await render();
+    }), h('p', {}, 'Not your phone? ', h('button', { class: 'plain', onclick: showSignIn }, 'Go back')));
+  };
   const showSignIn = () => panel.replaceChildren(h('h2', {}, 'Sign in'), signIn,
     h('p', {}, 'New player? ', h('button', { class: 'plain', onclick: showSignUp }, 'Create an account')));
   const showSignUp = () => {
@@ -484,10 +540,12 @@ async function checkInPage() {
       locating = true;
       card.dataset.busy = '1';
       button.disabled = true;
-      button.textContent = 'Finding your location';
+      button.textContent = 'Confirming it is you';
       error.textContent = '';
       try {
-        await api('POST', `/sessions/${next.id}/checkin`, { ...await locate({ onReading: (m) => { button.textContent = `Finding your location, within ${m} m`; } }), waited: Math.round(performance.now() - tapped) });
+        const proof = await askPhone(false); // first, while the tap still counts as permission to ask
+        button.textContent = 'Finding your location';
+        await api('POST', `/sessions/${next.id}/checkin`, { proof, ...await locate({ onReading: (m) => { button.textContent = `Finding your location, within ${m} m`; } }), waited: Math.round(performance.now() - tapped) });
         await render();
       } catch (e) { error.textContent = e.message; }
       locating = false;
@@ -503,10 +561,11 @@ async function checkInPage() {
     if (checkedIn) card.append(h('p', {}, next.source === 'self' ? `You checked in at ${time(next.marked_at)}, ${sinceStart(next.marked_at, next.starts_at)}. Your captain confirms the register after practice.` : 'Your captain marked you in.'));
     else {
       if (next.status === 'excused') card.append(h('p', {}, 'Your captain has excused you. You can still check in if you come.'));
-      card.append(left, button, error, absence(next), h('p', { class: 'soft small' }, await locationHint()));
+      card.append(left, ...(data.phoneSet ? [button, error] : [await phoneSetup()]), absence(next), h('p', { class: 'soft small' }, await locationHint()));
     }
   } else {
     card.append(h('h2', {}, 'No practice scheduled'), h('p', { class: 'soft' }, 'Practices appear here once your captain adds them.'));
+    if (!data.phoneSet) card.append(await phoneSetup());
   }
 
   const later = data.upcoming.filter((s) => s !== next).slice(0, 3);
@@ -622,6 +681,7 @@ async function registerPage(id, squad) {
     const lines = [];
     if (p.source === 'self') lines.push(h('small', {}, `Checked in at ${time(p.marked_at)}, ${sinceStart(p.marked_at, s.starts_at)}. ${p.distance} m from the hall, accurate to ${p.accuracy} m`));
     if (p.source === 'self' && p.distance + p.accuracy > s.radius) lines.push(h('small', { class: 'flag' }, 'Rough location, so make sure they are here'));
+    if (p.new_phone) lines.push(h('small', { class: 'flag' }, 'First check-in with this phone, so make sure it is them'));
     if (p.source === 'captain') lines.push(h('small', {}, `Set by captain or admin: ${p.note}`));
     if (p.sharedWith.length) lines.push(h('small', { class: 'flag' }, `Same phone as ${p.sharedWith.join(', ')}`));
     if (p.refused_m && !['present', 'late'].includes(p.status)) {
@@ -734,6 +794,9 @@ async function playersPage() {
         field('Team position', select('post', [['', 'None'], ...Object.entries(POST).filter(([k]) => p.role !== 'captain' || k === 'manager')], p.post ?? ''), 'A title on the Team page. It gives no extra access. To let someone confirm registers, use Make captain'),
         field('Phone number (optional)', h('input', { name: 'phone', type: 'tel', maxlength: 20, value: p.phone ?? '' }), 'The team sees it only for captains and people with a position'),
       ], 'Save position', async (v) => { await api('PUT', `/players/${p.id}`, v); d.close(); toast('Position saved'); await render(); }),
+      canEdit && p.phone_set && p.id !== me.id && h('button', { onclick: async () => {
+        try { await api('DELETE', `/players/${p.id}/passkey`); d.close(); toast(`${p.name} can set up a new phone`); await render(); } catch (e) { toast(e.message); }
+      } }, 'Allow new phone'),
       canEdit && p.photo_at && h('button', { onclick: async () => {
         try { await api('DELETE', `/players/${p.id}/photo`); d.close(); toast('Photo removed'); await render(); } catch (e) { toast(e.message); }
       } }, 'Remove photo'),
@@ -779,7 +842,7 @@ async function playersPage() {
       const list = players.filter((p) => p.squad === squad);
       return h('section', { class: 'stack squad' }, h('h2', {}, SQUAD[squad]), list.length
         ? h('ul', { class: `list${mySquads().length > 1 ? '' : ' multi'}` }, list.map((p) => h('li', {}, h('button', { class: 'item', onclick: () => manage(p) }, avatar(p),
-          h('div', {}, h('b', {}, p.name), h('small', {}, [p.index_no, p.batch].filter(Boolean).join(', '))),
+          h('div', {}, h('b', {}, p.name), h('small', {}, [p.index_no, p.batch].filter(Boolean).join(', ')), p.active && !p.phone_set ? h('small', { class: 'say' }, 'Phone not set up') : ''),
           !p.active ? h('span', { class: 'status excused' }, 'Inactive') : postsOf(p) && h('span', { class: 'status done' }, postsOf(p))))))
         : h('p', { class: 'soft' }, 'No players yet.'));
     })));
