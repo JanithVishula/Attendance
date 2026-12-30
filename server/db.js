@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 
 // Times are milliseconds since 1970, as BIGINT.
 const SCHEMA = `
@@ -90,6 +91,11 @@ CREATE TABLE IF NOT EXISTS photos (                  -- kept apart so ordinary q
   data BYTEA NOT NULL,
   at BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS failures (                -- wrong sign-ins, so every copy of the server shares the same limit
+  key TEXT PRIMARY KEY,
+  n INTEGER NOT NULL,
+  until BIGINT NOT NULL
+);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS batch TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS hand TEXT;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS note TEXT;                         -- message to players
@@ -102,7 +108,7 @@ CREATE INDEX IF NOT EXISTS audit_session ON audit(session_id, user_id);
  * Open the shared Postgres database (Neon), or a temporary in-memory one for the demo and tests.
  * Queries use ? for values. Inside transaction(), every query automatically joins that transaction.
  */
-export async function openDb(url) {
+export async function openDb(url, { onPool } = {}) {
   const current = new AsyncLocalStorage();
   let root, begin, close;
   if (url === 'memory') {
@@ -115,9 +121,16 @@ export async function openDb(url) {
   } else {
     const { default: pg } = await import('pg');
     pg.types.setTypeParser(20, Number); // BIGINT and COUNT as plain numbers
-    const pool = new pg.Pool({ connectionString: url, max: 10, connectionTimeoutMillis: 15_000 });
+    const pool = new pg.Pool({ connectionString: url, max: 10, idleTimeoutMillis: 5000, connectionTimeoutMillis: 15_000 });
+    onPool?.(pool);
     pool.on('error', (e) => console.error('Idle database connection dropped:', e.message)); // the pool reconnects by itself
-    await pool.query(SCHEMA);
+    // The tables carry a fingerprint of SCHEMA, so they are only touched when it has changed.
+    const version = createHash('sha256').update(SCHEMA).digest('hex').slice(0, 16);
+    const { rows } = await pool.query("SELECT obj_description(to_regclass('users'), 'pg_class') AS version");
+    if (rows[0].version !== version) {
+      // Several statements in one query run as one transaction. The lock stops two starting servers doing this together.
+      await pool.query(`SELECT pg_advisory_xact_lock(2); ${SCHEMA} COMMENT ON TABLE users IS '${version}';`);
+    }
     root = pool;
     begin = async (fn) => {
       const client = await pool.connect();

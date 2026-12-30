@@ -83,7 +83,8 @@ export function createApp({ db, now = Date.now }) {
         await run('UPDATE sessions SET closed = 1 WHERE id = ?', s.id);
       }
       const end = (await get('SELECT MIN(ends_at) AS at FROM sessions WHERE closed = 0 AND cancelled = 0')).at;
-      due = Math.min(end ?? Infinity, atLocal(addDays(localDate(now()), 1), 0));
+      // At most 5 minutes, because another copy of the server may have changed the practices.
+      due = Math.min(end ?? Infinity, atLocal(addDays(localDate(now()), 1), 0), now() + 5 * 60_000);
     });
   }
 
@@ -184,7 +185,6 @@ export function createApp({ db, now = Date.now }) {
 
   const ANY = ['player', 'captain', 'admin'];
   const STAFF = ['captain', 'admin'];
-  const failures = new Map(); // sign-in throttling: key -> { n, until }
 
   const publicUser = (u) => ({ id: u.id, name: u.name, indexNo: u.index_no, squad: u.squad, role: u.role,
     batch: u.batch, hand: u.hand, photo_at: u.photo_at ?? null, mustChange: u.role !== 'player' && !!u.must_change });
@@ -201,27 +201,26 @@ export function createApp({ db, now = Date.now }) {
     ['POST', '/api/login', null, async ({ body, req, setCookie, device }) => {
       const indexNo = text(body.indexNo, 'Index number', 40);
       const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
-      const ip = process.env.TRUST_PROXY === '1'
+      const ip = process.env.TRUST_PROXY === '1' || process.env.VERCEL
         ? (req.headers['x-forwarded-for'] ?? '').split(',').at(-1).trim() : req.socket.remoteAddress;
       const key = `${indexNo.toLowerCase()}|${ip}`;
-      if (failures.size > 5000) for (const [k, v] of failures) if (v.until < now()) failures.delete(k);
-      const f = failures.get(key);
-      if (f && f.until > now() && f.n >= 8) fail(429, 'Too many wrong attempts. Try again in 15 minutes.');
-      const wrong = (message, extra) => {
-        const current = failures.get(key);
-        failures.set(key, { n: current && current.until > now() ? current.n + 1 : 1, until: now() + 15 * 60_000 });
+      const f = await get('SELECT n FROM failures WHERE key = ? AND until > ?', key, now());
+      if (f?.n >= 8) fail(429, 'Too many wrong attempts. Try again in 15 minutes.');
+      const wrong = async (message, extra) => {
+        await run(`INSERT INTO failures (key, n, until) VALUES (?,1,?) ON CONFLICT (key) DO UPDATE
+          SET n = CASE WHEN failures.until > ? THEN failures.n + 1 ELSE 1 END, until = excluded.until`, key, now() + 15 * 60_000, now());
         fail(401, message, extra);
       };
       const u = await get(`SELECT u.*, p.at AS photo_at FROM users u LEFT JOIN photos p ON p.user_id = u.id
         WHERE lower(u.index_no) = lower(?) AND (u.active = 1 OR u.pending = 1)`, indexNo);
-      if (!u) wrong('No account has that index number. Check it, or create an account.');
+      if (!u) await wrong('No account has that index number. Check it, or create an account.');
       if (u.pending) fail(403, 'Your account is waiting for approval. Ask the admin or your captain to approve it.');
       // Players need only their index number. Staff can change records, so they also need a password.
       if (u.role !== 'player') {
         if (!password) fail(401, 'Captains and admins also need a password.', { code: 'password' });
-        if (!(await checkPassword(password, u.pass_hash))) wrong('That password is wrong.', { code: 'password' });
+        if (!(await checkPassword(password, u.pass_hash))) await wrong('That password is wrong.', { code: 'password' });
       }
-      failures.delete(key);
+      await run('DELETE FROM failures WHERE key = ? OR until < ?', key, now());
       const token = newToken();
       await run('DELETE FROM logins WHERE expires_at < ?', now());
       await run('INSERT INTO logins VALUES (?,?,?)', hashToken(token), u.id, now() + LOGIN_TTL);
@@ -587,7 +586,7 @@ export function createApp({ db, now = Date.now }) {
   // ---- HTTP ----
 
   const listFiles = () => new Set(readdirSync(PUBLIC, { recursive: true }).map((f) => f.replaceAll('\\', '/')));
-  let files = listFiles();
+  let files = new Set(); // read on first use. On Vercel, public/ is served separately and is not here
 
   const built = new Map(); // file name -> { data, tag, gz }, rebuilt when the file changes
 
@@ -612,6 +611,7 @@ export function createApp({ db, now = Date.now }) {
 
   async function readJson(req, limit) {
     if (!/^application\/json\b/.test(req.headers['content-type'] ?? '')) fail(415, 'Send JSON.');
+    if (req.readableEnded && req.body && typeof req.body === 'object') return req.body; // a host that has already read it
     const chunks = [];
     let size = 0;
     for await (const c of req) {

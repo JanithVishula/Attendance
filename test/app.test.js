@@ -15,7 +15,7 @@ test.after(() => db.close());
 /** A server with its own database and a clock the test controls. Practice: Monday 4 Jan 2027, 4 to 6 pm. */
 async function setup(t, { squad = 'both' } = {}) {
   const clock = { now: at('2027-01-03T09:00') };
-  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit RESTART IDENTITY');
+  await db.run('TRUNCATE users, photos, logins, venues, schedules, sessions, attendance, confirmations, audit, failures RESTART IDENTITY');
   const add = async (id, sq, role) => (await db.get('INSERT INTO users (index_no,name,squad,role,pass_hash,must_change,created_at) VALUES (?,?,?,?,?,0,?) RETURNING id',
     id, `Name ${id}`, sq, role, hash, clock.now)).id;
   const ids = { admin: await add('admin', null, 'admin'), mc: await add('mc', 'men', 'captain'), wc: await add('wc', 'women', 'captain'),
