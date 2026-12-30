@@ -194,6 +194,9 @@ button.item:focus-visible, a.item:focus-visible { outline-offset: -3px; }
 .item > .icon { color: var(--soft); width: 1.2rem; }
 .avatar { flex: none; width: 2.75rem; height: 2.75rem; border-radius: 50%; object-fit: cover; background: #e4e6f4; color: var(--navy); display: grid; place-items: center; font-weight: 600; font-size: .95rem; }
 .avatar.big { width: 6rem; height: 6rem; font-size: 1.8rem; }
+.person { padding: 1.15rem; }
+.person .post { color: var(--red); font-weight: 600; }
+.person a { font-weight: 600; }
 .me { display: flex; gap: 1.25rem; align-items: center; }
 .me .stack { flex: 1; min-width: 0; }
 label.button { display: inline-grid; position: relative; overflow: hidden; }

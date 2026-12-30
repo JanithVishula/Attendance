@@ -59,6 +59,8 @@ const minutes = (m) => time(Date.UTC(2026, 0, 1, 0, m) - 330 * 60_000);
 const SQUAD = { men: "Men's squad", women: "Women's squad", both: 'Both squads' };
 const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 const hhmmOf = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const POST = { vice_captain: 'Vice-captain', manager: 'Team manager' };
+const postsOf = (p) => [p.role === 'captain' && 'Captain', POST[p.post]].filter(Boolean).join(', ');
 const HAND = { right: 'Right-handed', left: 'Left-handed' };
 const STATUS = { present: 'Present', late: 'Late', absent: 'Absent', excused: 'Excused' };
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -146,6 +148,7 @@ const ICONS = {
   schedule: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 7v5l3.500 2',
   reports: 'M4 20.500h16M6.500 17v-5M12 17V5M17.500 17V9',
   profile: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4.500 20.500c.3-4 3.500-6 7.500-6s7.200 2 7.500 6',
+  team: 'M12 3l2.700 5.600 6.100.8-4.500 4.200 1.100 6.100L12 16.800l-5.400 2.900 1.100-6.100L3.200 9.400l6.100-.8z',
   more: 'M5 5h5v5H5zM14 5h5v5h-5zM5 14h5v5H5zM14 14h5v5h-5z',
   check: 'M5 12.500 10 17.500 19.500 7',
   back: 'M14.500 5 7.500 12l7 7',
@@ -211,6 +214,7 @@ const TABS = {
   players: ['Players', playersPage, ['captain', 'admin'], ['captain', 'admin']],
   schedule: ['Schedule', schedulePage, ['captain', 'admin'], ['admin']],
   reports: ['Reports', reportsPage, ['captain', 'admin'], ['admin']],
+  team: ['Team', teamPage, ['player', 'captain', 'admin'], ['player']],
   record: ['My record', recordPage, ['player', 'captain'], ['player']],
   profile: ['Profile', profilePage, ['player', 'captain', 'admin'], ['player', 'admin']],
   more: ['More', morePage, ['captain'], ['captain']],
@@ -358,7 +362,7 @@ function passwordPage() {
 
 // ---- Profile and More ----
 
-const roleText = () => (me.role === 'admin' ? 'Admin' : `${me.role === 'captain' ? 'Captain' : 'Player'}, ${SQUAD[me.squad].toLowerCase()}`);
+const roleText = () => (me.role === 'admin' ? 'Admin' : `${postsOf(me) || 'Player'}, ${SQUAD[me.squad].toLowerCase()}`);
 async function signOut() {
   try { await api('POST', '/logout', {}); } catch (e) { toast(e.message); return; }
   me = null; cache.clear(); history.replaceState(null, '', '/'); render();
@@ -376,19 +380,20 @@ function profilePage() {
   return page('Profile', null, h('div', { class: 'split' }, h('div', { class: 'col' },
     h('section', { class: 'card me' }, avatar(me, true), h('div', { class: 'stack' }, h('h2', {}, me.name),
       h('div', { class: 'row' }, h('label', { class: 'button' }, me.photo_at ? 'Change photo' : 'Add a photo', file), me.photo_at && h('button', { onclick: removePhoto }, 'Remove')),
-      h('p', { class: 'soft small' }, me.role === 'admin' ? 'Only you and other admins can see it.' : 'Only you, your captain and admins can see it. It helps them recognise you.'), error)),
+      h('p', { class: 'soft small' }, me.role === 'admin' ? 'Only you and other admins can see it.' : postsOf(me) ? 'Shown to everyone on the Team page.' : 'Only you, your captain and admins can see it. It helps them recognise you.'), error)),
     h('dl', { class: 'card facts' }, [['Index number', me.indexNo], ['Role', roleText()]].map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v))))),
     h('div', { class: 'col' },
     me.role !== 'admin' && h('section', { class: 'card' }, form({ class: 'stack' }, [
       field('Faculty and batch', h('input', { name: 'batch', value: me.batch ?? '', maxlength: 60, placeholder: 'Engineering, batch 21' })),
       field('Playing hand', select('hand', [['', 'Not set'], ['right', 'Right'], ['left', 'Left']], me.hand ?? '')),
+      postsOf(me) && field('Phone number (optional)', h('input', { name: 'phone', type: 'tel', autocomplete: 'tel', maxlength: 20, value: me.phone ?? '', placeholder: '071 234 5678' }), 'Shown to everyone signed in, on the Team page'),
     ], 'Save details', async (v) => { me = await api('PUT', '/profile', v); toast('Details saved'); await render(); })),
     me.role !== 'player' && h('details', {}, h('summary', {}, 'Change password'),
       form({ class: 'stack' }, passwordFields(), 'Save password', async (v) => { me = await api('POST', '/password', v); toast('Password saved'); await render(); })),
     h('div', {}, h('button', { class: 'danger', onclick: signOut }, 'Sign out')))));
 }
 function morePage() {
-  return page('More', null, h('ul', { class: 'list' }, ['schedule', 'reports', 'record', 'profile'].map((k) =>
+  return page('More', null, h('ul', { class: 'list' }, ['schedule', 'reports', 'team', 'record', 'profile'].map((k) =>
     h('li', {}, h('a', { class: 'item', href: `#${k}` }, h('span', { class: 'tile' }, icon(k)), h('div', {}, h('b', {}, TABS[k][0])), icon('next'))))));
 }
 
@@ -648,6 +653,19 @@ async function registerPage(id, squad) {
       `Confirm register: ${inCount} attended, ${r.players.length - inCount} did not`)));
 }
 
+// ---- Team ----
+
+async function teamPage() {
+  const people = await load('/team');
+  const group = (title, list, empty) => h('section', { class: 'stack' }, h('h2', {}, title),
+    list.length ? h('ul', { class: 'list' }, list.map((p) => h('li', { class: 'item person' }, avatar(p, true),
+      h('div', {}, h('b', {}, p.name), h('small', { class: 'post' }, postsOf(p)), p.batch && h('small', {}, p.batch),
+        p.phone && h('a', { href: `tel:${p.phone.replace(/[^+\d]/g, '')}` }, p.phone)))))
+      : h('p', { class: 'card soft' }, empty));
+  const squad = (s) => group(SQUAD[s], people.filter((p) => p.squad === s && (p.role === 'captain' || p.post === 'vice_captain')), 'No captain chosen yet.');
+  return page('Team', null, h('div', { class: 'split' }, group('Management', people.filter((p) => p.post === 'manager'), 'No team manager chosen yet.'), squad('men'), squad('women')));
+}
+
 // ---- Players ----
 
 function passwordDialog(p) {
@@ -673,6 +691,10 @@ async function playersPage() {
       try { const r = await api('PUT', `/players/${p.id}`, body); d.close(); toast(done); await render(); if (r.password) passwordDialog(r); } catch (e) { toast(e.message); }
     };
     const d = dialog(p.name, p.photo_at && avatar(p, true), h('p', { class: 'soft' }, [p.index_no, SQUAD[p.squad].toLowerCase(), p.batch, HAND[p.hand]?.toLowerCase()].filter(Boolean).join(', ')),
+      me.role === 'admin' && form({ class: 'stack' }, [
+        field('Team position', select('post', [['', 'None'], ...Object.entries(POST).filter(([k]) => p.role !== 'captain' || k !== 'vice_captain')], p.post ?? ''), 'A title on the Team page. It gives no extra access'),
+        field('Phone number (optional)', h('input', { name: 'phone', type: 'tel', maxlength: 20, value: p.phone ?? '' }), 'The team sees it only for captains and people with a position'),
+      ], 'Save position', async (v) => { await api('PUT', `/players/${p.id}`, v); d.close(); toast('Position saved'); await render(); }),
       canEdit && p.photo_at && h('button', { onclick: async () => {
         try { await api('DELETE', `/players/${p.id}/photo`); d.close(); toast('Photo removed'); await render(); } catch (e) { toast(e.message); }
       } }, 'Remove photo'),
@@ -686,6 +708,7 @@ async function playersPage() {
       canEdit && p.active ? h('p', { class: 'soft small' }, 'Deactivating stops sign-in and future practices. Past attendance is kept.') : '');
   };
   return page('Players', null,
+    me.role === 'admin' && h('div', {}, h('a', { class: 'button', href: '#team' }, 'See the Team page')),
     waiting.length > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Waiting for approval'),
       h('p', { class: 'soft' }, 'Check that you know the player and the index number is theirs.'),
       h('ul', { class: 'list multi' }, waiting.map((p) => h('li', { class: 'item' },
@@ -718,7 +741,7 @@ async function playersPage() {
       return h('section', { class: 'stack squad' }, h('h2', {}, SQUAD[squad]), list.length
         ? h('ul', { class: `list${mySquads().length > 1 ? '' : ' multi'}` }, list.map((p) => h('li', {}, h('button', { class: 'item', onclick: () => manage(p) }, avatar(p),
           h('div', {}, h('b', {}, p.name), h('small', {}, [p.index_no, p.batch].filter(Boolean).join(', '))),
-          !p.active ? h('span', { class: 'status excused' }, 'Inactive') : p.role === 'captain' ? h('span', { class: 'status done' }, 'Captain') : ''))))
+          !p.active ? h('span', { class: 'status excused' }, 'Inactive') : postsOf(p) && h('span', { class: 'status done' }, postsOf(p))))))
         : h('p', { class: 'soft' }, 'No players yet.'));
     })));
 }
