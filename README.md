@@ -21,10 +21,20 @@ Attendance for University of Moratuwa table tennis practices. Players check in o
 | Schedule and venues | No | Own team and shared practices, all venues | Everything |
 | Choose captains, reopen confirmed registers | No | No | Yes |
 
-## Signing in
+## One phone, one player
 
-- **Players** type only their index number. An admin or captain adds them, or they create an account and wait for approval.
-- **Captains and admins** also need a password, because they can change attendance. Making someone a captain shows a temporary password once.
+- The first time a player signs in, they type their index number and set up their phone with its fingerprint, face or screen lock. This uses passkeys, so the fingerprint or face never leaves the phone.
+- After that, only that player can sign in on the phone, and their index number opens only there. Any browser on the same phone usually works.
+- Every check-in asks for the fingerprint, face or screen lock again.
+- A player's first check-in with a phone is flagged in the register, so the captain can make sure it is really them.
+- **New phone:** a captain or admin opens the player under Players and chooses **Allow new phone**. This signs the old phone out. Only an admin can do this for a captain.
+- **Phone does not support it:** the player cannot sign in, so the captain marks them present in the register.
+- Passkeys belong to the site's address. If the address changes, everyone needs **Allow new phone** and has to set up again.
+
+## Accounts
+
+- **Players** are added by an admin or captain, or create an account and wait for approval. They have no password.
+- **Captains and admins** sign in with a password, on any device, because they can change attendance. Making someone a captain shows a temporary password once. Captains set up a phone on the Home page before they check in.
 
 ## Try the demo
 
@@ -74,6 +84,7 @@ Any host that runs Node works with `npm start`.
 |---|---|---|
 | `DATABASE_URL` | none | Neon connection string |
 | `PORT` | 3000 | Port to listen on |
+| `SITE_HOST` | Vercel's production address | The address passkeys belong to, such as `example.com`. Other hosts use the address in the browser |
 | `TRUST_PROXY` | off | Set to `1` only behind an HTTPS proxy, so sign-in limits use each visitor's real address. Not needed on Vercel |
 
 ## Changing practices
@@ -93,7 +104,8 @@ Players can add a profile photo, their faculty and batch, and playing hand. Phot
 
 ## Limits to know about
 
-- Anyone who knows a player's index number can sign in as that player and see their record.
+- Whoever signs in first with an index number locks it to their phone, so get everyone to set up at the first practice.
+- Someone who has a friend's phone and its screen lock PIN can still check in for them.
 - A determined player can fake GPS. The register flags two players using the same phone and shows refused far-away attempts, but the captain's look around the hall is the real check.
 - Location comes from the player's own phone, the same position Google Maps shows. The browser asks for permission first. It is read only at check-in, so the app cannot tell if someone leaves early. Captains can correct that.
 - Coordinates are not stored, only the distance from the venue and the GPS accuracy.

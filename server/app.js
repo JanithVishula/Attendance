@@ -10,6 +10,8 @@ import {
   localDate, atLocal, weekdayOf, addDays, isDate, parseTime, judgeCheckIn, CONFIRM_WINDOW, MAX_ACCURACY_M, MAX_WAIT,
 } from './rules.js';
 
+import { passkeys, siteOf } from './passkeys.js';
+
 const DAY = 86_400_000;
 const LOGIN_TTL = 60 * DAY;
 const HORIZON_DAYS = 14; // how far ahead weekly slots become real practices
@@ -51,6 +53,7 @@ const oneOf = (v, options, label) => (options.includes(v) ? v : fail(400, `${lab
 
 export function createApp({ db, now = Date.now }) {
   const { get, all, run } = db;
+  const phones = passkeys({ db, now });
   const audit = (actor, action, { session = null, user = null, detail = null } = {}) =>
     run('INSERT INTO audit (at, actor, action, session_id, user_id, detail) VALUES (?,?,?,?,?,?)',
       now(), actor, action, session, user, detail);
@@ -220,17 +223,31 @@ export function createApp({ db, now = Date.now }) {
         WHERE lower(u.index_no) = lower(?) AND (u.active = 1 OR u.pending = 1)`, indexNo);
       if (!u) await wrong('No account has that index number. Check it, or create an account.');
       if (u.pending) fail(403, 'Your account is waiting for approval. Ask the admin or your captain to approve it.');
-      // Players need only their index number. Staff can change records, so they also need a password.
+      // Staff sign in with a password, on any device. Players sign in only on their own phone, set up the first time.
       if (u.role !== 'player') {
         if (!password) fail(401, 'Captains and admins also need a password.', { code: 'password' });
         if (!(await checkPassword(password, u.pass_hash))) await wrong('That password is wrong.', { code: 'password' });
+      }
+      const browser = device ?? newToken();
+      if (u.role === 'player') {
+        const site = siteOf(req);
+        if (!site.right) fail(409, `Open ${site.origin} to sign in.`);
+        const taken = 'This phone belongs to another player. Sign in on your own phone.';
+        if (await phones.taken(u.id, device)) fail(403, taken);
+        const mine = await phones.find(u.id);
+        if (!body.passkey) return { passkey: { set: !!mine, options: mine ? await phones.proofOptions(mine, site) : await phones.setupOptions(u, site) } };
+        if (mine && !(await phones.prove(mine, body.passkey, site))) await wrong('This is not the phone set up for that index number. Use your own phone, or ask your captain to allow a new one.');
+        if (!mine) {
+          if (!(await phones.setup(u, body.passkey, site, browser))) fail(400, 'Your phone could not be set up. Try again.');
+          await audit(u.id, 'set_phone', { user: u.id });
+        }
       }
       await run('DELETE FROM failures WHERE key = ? OR until < ?', key, now());
       const token = newToken();
       await run('DELETE FROM logins WHERE expires_at < ?', now());
       await run('INSERT INTO logins VALUES (?,?,?)', hashToken(token), u.id, now() + LOGIN_TTL);
       setCookie('sid', token, LOGIN_TTL);
-      if (!device) setCookie('dev', newToken(), 365 * DAY);
+      setCookie('dev', browser, 365 * DAY);
       return publicUser(u);
     }],
     ['POST', '/api/signup', null, async ({ body }) => {
@@ -299,6 +316,7 @@ export function createApp({ db, now = Date.now }) {
     // Players
     ['GET', '/api/home', ['player', 'captain'], async ({ user }) => ({
       now: now(),
+      phoneSet: !!(await phones.find(user.id)),
       upcoming: await all(`SELECT s.id, s.opens_at, s.starts_at, s.late_at, s.ends_at, s.squad, s.cancelled, s.cancel_note, s.note,
           v.name AS venue, v.lat, v.lon, a.status, a.source, a.marked_at, ab.reason
         FROM sessions s JOIN venues v ON v.id = s.venue_id
@@ -311,7 +329,29 @@ export function createApp({ db, now = Date.now }) {
         LEFT JOIN absences ab ON ab.session_id = s.id AND ab.user_id = a.user_id
         WHERE a.user_id = ? AND s.closed = 1 AND s.cancelled = 0 ORDER BY s.starts_at DESC LIMIT 60`, user.squad, user.id),
     })],
-    ['POST', '/api/sessions/:id/checkin', ['player', 'captain'], async ({ user, id, body, device }) => {
+    // The phone is proved again at every check-in. Players set theirs up at sign-in, and captains here.
+    ['POST', '/api/passkey/options', ['player', 'captain'], async ({ user, req, device }) => {
+      const site = siteOf(req);
+      if (!site.right) fail(409, `Open ${site.origin} to check in.`);
+      const key = await phones.find(user.id);
+      if (!key && await phones.taken(user.id, device)) fail(403, 'This phone belongs to another player. Use your own phone.');
+      return { set: !!key, options: key ? await phones.proofOptions(key, site) : await phones.setupOptions(user, site) };
+    }],
+    ['POST', '/api/passkey', ['player', 'captain'], async ({ user, req, body, device }) => {
+      if (await phones.find(user.id)) fail(409, 'Your account already has a phone. If you have a new one, ask your captain to allow it.');
+      if (!(await phones.setup(user, body.response, siteOf(req), device))) fail(400, 'Your phone could not be set up. Try again.');
+      await audit(user.id, 'set_phone', { user: user.id });
+      return {};
+    }],
+    ['DELETE', '/api/players/:id/passkey', STAFF, async ({ user, id }) => {
+      const p = await managedPlayer(user, id);
+      if (p.id === user.id) fail(403, 'Ask an admin to allow your new phone.');
+      await run('DELETE FROM passkeys WHERE user_id = ?', p.id);
+      if (p.role === 'player') await run('DELETE FROM logins WHERE user_id = ?', p.id); // signs the old phone out
+      await audit(user.id, 'allow_new_phone', { user: p.id });
+      return {};
+    }],
+    ['POST', '/api/sessions/:id/checkin', ['player', 'captain'], async ({ user, id, body, device, req }) => {
       const s = await findSession(id);
       if (s.squad !== 'both' && s.squad !== user.squad) fail(403, 'This practice is for the other team.');
       const { lat, lon, accuracy } = body;
@@ -339,6 +379,9 @@ export function createApp({ db, now = Date.now }) {
         }[code], { code, keep: true }); // keep: save the refusal for the captain to see
       }
       if (existing?.status === 'absent' && existing.source !== 'auto') fail(409, 'Your captain marked you absent. Speak to them to change it.');
+      const key = await phones.find(user.id);
+      if (!key) fail(403, 'Set up your phone first, then check in.', { code: 'phone' });
+      if (!(await phones.prove(key, body.proof, siteOf(req)))) fail(403, 'Your phone could not confirm it is you. Tap Check in to try again.', { code: 'phone' });
       await run(`INSERT INTO attendance (session_id, user_id, status, source, marked_at, distance, accuracy, device)
         VALUES (?,?,?,'self',?,?,?,?)
         ON CONFLICT (session_id, user_id) DO UPDATE SET status = excluded.status, source = 'self', marked_at = excluded.marked_at,
@@ -422,9 +465,11 @@ export function createApp({ db, now = Date.now }) {
       const s = await managedSession(user, id);
       const squad = managedSquad(user, s, query.get('squad') ?? undefined);
       const rows = await all(`SELECT u.id, u.name, u.index_no, a.status, a.source, a.marked_at, a.distance, a.accuracy, a.note, a.device, ab.reason, ph.at AS photo_at,
+          a.source = 'self' AND pk.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM attendance o WHERE o.user_id = u.id AND o.source = 'self'
+            AND o.session_id <> a.session_id AND o.marked_at >= pk.created_at AND o.marked_at < a.marked_at) AS new_phone,
           (SELECT detail FROM audit WHERE session_id = $1 AND user_id = u.id AND action = 'refused_too_far' ORDER BY id DESC LIMIT 1) AS refused_m
         FROM users u LEFT JOIN attendance a ON a.session_id = $1 AND a.user_id = u.id LEFT JOIN photos ph ON ph.user_id = u.id
-          LEFT JOIN absences ab ON ab.session_id = $1 AND ab.user_id = u.id
+          LEFT JOIN absences ab ON ab.session_id = $1 AND ab.user_id = u.id LEFT JOIN passkeys pk ON pk.user_id = u.id
         WHERE u.role <> 'admin' AND u.squad = $2
           AND (a.user_id IS NOT NULL OR ($3 = 0 AND u.active = 1 AND u.created_at <= $4))
         ORDER BY lower(u.name)`, s.id, squad, s.closed, s.ends_at);
@@ -550,8 +595,9 @@ export function createApp({ db, now = Date.now }) {
     }],
 
     // Captains and admins: players
-    ['GET', '/api/players', STAFF, async ({ user }) => (await all(`SELECT id, index_no, name, squad, role, active, pending, batch, hand, post, phone, p.at AS photo_at
-      FROM users LEFT JOIN photos p ON p.user_id = id
+    ['GET', '/api/players', STAFF, async ({ user }) => (await all(`SELECT users.id, index_no, name, squad, role, active, pending, batch, hand, post, phone, p.at AS photo_at,
+        EXISTS (SELECT 1 FROM passkeys k WHERE k.user_id = users.id) AS phone_set
+      FROM users LEFT JOIN photos p ON p.user_id = users.id
       WHERE role <> 'admin' ORDER BY active DESC, lower(name)`)).filter((p) => squadsOf(user).includes(p.squad))],
     ['POST', '/api/players', STAFF, async ({ user, body }) => {
       const squad = oneOf(body.squad, squadsOf(user), 'Team');
@@ -698,7 +744,8 @@ export function createApp({ db, now = Date.now }) {
       let user = null;
       if (route.who) {
         user = cookies.sid && await get(`SELECT u.*, p.at AS photo_at FROM logins l JOIN users u ON u.id = l.user_id LEFT JOIN photos p ON p.user_id = u.id
-          WHERE l.token_hash = ? AND l.expires_at > ? AND u.active = 1`, hashToken(cookies.sid), now());
+          WHERE l.token_hash = ? AND l.expires_at > ? AND u.active = 1
+            AND (u.role <> 'player' OR EXISTS (SELECT 1 FROM passkeys k WHERE k.user_id = u.id))`, hashToken(cookies.sid), now());
         if (!user) fail(401, 'Sign in to continue.');
         if (user.role !== 'player' && user.must_change && !['/api/me', '/api/password', '/api/logout'].includes(url.pathname)) fail(403, 'Choose a new password first.');
         if (!route.who.includes(user.role)) fail(403, 'You do not have access to that.');
@@ -711,7 +758,7 @@ export function createApp({ db, now = Date.now }) {
       result = await answer();
     } else {
       // Each change is one transaction. Check-ins may run side by side, but never during a captain's or admin's change.
-      const lock = url.pathname.endsWith('/checkin') ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
+      const lock = /\/checkin$|^\/api\/passkey/.test(url.pathname) ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
       let refused;
       result = await db.transaction(async () => {
         await run(`SELECT ${lock}(1)`);
