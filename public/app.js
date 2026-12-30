@@ -373,18 +373,19 @@ function profilePage() {
     file.value = '';
   } });
   const removePhoto = async () => { try { me = await api('DELETE', '/photo'); toast('Photo removed'); await render(); } catch (e) { error.textContent = e.message; } };
-  return page('Profile', null,
+  return page('Profile', null, h('div', { class: 'split' }, h('div', { class: 'col' },
     h('section', { class: 'card me' }, avatar(me, true), h('div', { class: 'stack' }, h('h2', {}, me.name),
       h('div', { class: 'row' }, h('label', { class: 'button' }, me.photo_at ? 'Change photo' : 'Add a photo', file), me.photo_at && h('button', { onclick: removePhoto }, 'Remove')),
       h('p', { class: 'soft small' }, me.role === 'admin' ? 'Only you and other admins can see it.' : 'Only you, your captain and admins can see it. It helps them recognise you.'), error)),
+    h('dl', { class: 'card facts' }, [['Index number', me.indexNo], ['Role', roleText()]].map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v))))),
+    h('div', { class: 'col' },
     me.role !== 'admin' && h('section', { class: 'card' }, form({ class: 'stack' }, [
       field('Faculty and batch', h('input', { name: 'batch', value: me.batch ?? '', maxlength: 60, placeholder: 'Engineering, batch 21' })),
       field('Playing hand', select('hand', [['', 'Not set'], ['right', 'Right'], ['left', 'Left']], me.hand ?? '')),
     ], 'Save details', async (v) => { me = await api('PUT', '/profile', v); toast('Details saved'); await render(); })),
-    h('dl', { class: 'card facts' }, [['Index number', me.indexNo], ['Role', roleText()]].map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
     me.role !== 'player' && h('details', {}, h('summary', {}, 'Change password'),
       form({ class: 'stack' }, passwordFields(), 'Save password', async (v) => { me = await api('POST', '/password', v); toast('Password saved'); await render(); })),
-    h('div', {}, h('button', { class: 'danger', onclick: signOut }, 'Sign out')));
+    h('div', {}, h('button', { class: 'danger', onclick: signOut }, 'Sign out')))));
 }
 function morePage() {
   return page('More', null, h('ul', { class: 'list' }, ['schedule', 'reports', 'record', 'profile'].map((k) =>
@@ -472,13 +473,16 @@ async function checkInPage() {
   return [
     h('header', { class: 'band jersey tall' }, h('div', { class: 'wrap' },
       h('p', {}, hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'), h('h1', {}, me.name))),
-    h('div', { class: 'wrap page home' }, card,
-      h('section', { class: 'stack' }, h('div', { class: 'head' }, h('h2', {}, 'Your attendance'), h('a', { href: '#record' }, 'See all')),
+    h('div', { class: 'wrap page home' },
+      h('div', { class: 'col' }, card, data.history.length > 0 && h('section', { class: 'stack recent' },
+        h('div', { class: 'head' }, h('h2', {}, 'Recent practices'), h('a', { href: '#record' }, 'See all')),
+        h('ul', { class: 'list' }, data.history.slice(0, 4).map(historyItem)))),
+      h('div', { class: 'col' }, h('section', { class: 'stack' }, h('div', { class: 'head' }, h('h2', {}, 'Your attendance'), h('a', { href: '#record' }, 'See all')),
         t.counted ? h('div', { class: 'card numbers' },
           [[`${t.percent}%`, 'Attended'], [t.present, 'On time'], [t.late, 'Late'], [t.absent, 'Absent']].map(([n, label]) => h('div', {}, h('b', {}, n), h('span', {}, label))))
           : h('p', { class: 'card soft' }, 'Your numbers show here after your first practice.')),
       later.length > 0 && h('section', { class: 'stack' }, h('div', { class: 'head' }, h('h2', {}, 'Coming up'), h('a', { href: '#calendar' }, 'Calendar')),
-        h('ul', { class: 'list' }, later.map(upcomingItem)))),
+        h('ul', { class: 'list' }, later.map(upcomingItem))))),
   ];
 }
 
@@ -486,7 +490,7 @@ async function recordPage() {
   const { history } = await load('/home');
   const t = totals(history);
   return page('My record', t.counted ? `You came to ${t.attended} of your last ${t.counted} practices` : null,
-    history.length ? h('ul', { class: 'list' }, history.map(historyItem)) : h('p', { class: 'card soft' }, 'Your attendance shows here after your first practice.'));
+    history.length ? h('ul', { class: 'list multi' }, history.map(historyItem)) : h('p', { class: 'card soft' }, 'Your attendance shows here after your first practice.'));
 }
 
 // ---- Calendar ----
@@ -523,7 +527,7 @@ async function calendarPage() {
   };
   const noon = (d) => Date.parse(`${d}T06:30:00Z`);
   const items = byDate.get(picked) ?? [];
-  return page('Calendar', null, h('div', { class: 'cal-page' },
+  return page('Calendar', null, h('div', { class: 'split cal-page' },
     h('section', { class: 'card' },
       h('div', { class: 'cal-head' }, h('button', { 'aria-label': 'Previous month', onclick: move(-1) }, icon('back')),
         h('h2', {}, fmt({ month: 'long', year: 'numeric' })(noon(month))), h('button', { 'aria-label': 'Next month', onclick: move(1) }, icon('next'))),
@@ -556,7 +560,7 @@ async function practicesPage(id, squad) {
     h('div', {}, h('a', { class: 'button', href: '#schedule' }, 'Add or change practices')),
     waiting > 0 && h('p', { class: 'notice' }, h('a', { href: '#players' }, `${waiting} new ${waiting === 1 ? 'player is' : 'players are'} waiting for approval`)),
     !groups.length && h('p', { class: 'soft' }, 'No practices yet. Add your weekly times under Schedule.'),
-    groups.map(([title, list]) => h('section', { class: title === 'On now' || title === 'Ready to confirm' ? 'stack urgent' : 'stack' }, h('h2', {}, title), h('ul', { class: 'list' }, list.map((s) =>
+    groups.map(([title, list]) => h('section', { class: title === 'On now' || title === 'Ready to confirm' ? 'stack urgent' : 'stack' }, h('h2', {}, title), h('ul', { class: 'list multi' }, list.map((s) =>
       h('li', {}, h('a', { class: 'item', href: `#practices/${s.id}/${s.squad}` },
         dateBlock(s.starts_at), h('div', {}, h('b', {}, `${time(s.starts_at)} to ${time(s.ends_at)}`),
           h('small', {}, `${me.role === 'admin' ? `${SQUAD[s.squad]}, ` : ''}${s.venue}`),
@@ -635,7 +639,7 @@ async function registerPage(id, squad) {
     h('section', { class: 'stack' },
       h('h2', {}, started ? `${inCount} of ${r.players.length} here` : `${r.players.length} players`),
       r.players.length
-        ? h('ul', { class: 'list' }, r.players.map((p) => h('li', {}, h('button', { class: 'item', disabled: !!r.locked, onclick: () => edit(p) }, avatar(p),
+        ? h('ul', { class: 'list multi' }, r.players.map((p) => h('li', {}, h('button', { class: 'item', disabled: !!r.locked, onclick: () => edit(p) }, avatar(p),
           h('div', {}, h('b', {}, p.name), h('small', {}, p.index_no), detail(p)),
           p.status ? statusText(p.status) : h('span', { class: 'soft' }, started ? 'Not in yet' : '')))))
         : h('p', { class: 'soft' }, 'No players in this squad yet. Add them under Players.')),
@@ -684,7 +688,7 @@ async function playersPage() {
   return page('Players', null,
     waiting.length > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Waiting for approval'),
       h('p', { class: 'soft' }, 'Check that you know the player and the index number is theirs.'),
-      h('ul', { class: 'list' }, waiting.map((p) => h('li', { class: 'item' },
+      h('ul', { class: 'list multi' }, waiting.map((p) => h('li', { class: 'item' },
         h('div', {}, h('b', {}, p.name), h('small', {}, `${p.index_no}, ${SQUAD[p.squad].toLowerCase()}`)),
         h('div', { class: 'row' },
           h('button', { class: 'main', 'aria-label': `Approve ${p.name}`, onclick: decide(p, 'approve', `${p.name} approved`) }, 'Approve'),
@@ -709,14 +713,14 @@ async function playersPage() {
       if (text) main.dataset.touched = '1'; else delete main.dataset.touched; // hold refreshes while searching
       for (const li of main.querySelectorAll('.squad li')) li.hidden = !li.textContent.toLowerCase().includes(text);
     } })),
-    mySquads().map((squad) => {
+    h('div', { class: 'split' }, mySquads().map((squad) => {
       const list = players.filter((p) => p.squad === squad);
       return h('section', { class: 'stack squad' }, h('h2', {}, SQUAD[squad]), list.length
-        ? h('ul', { class: 'list' }, list.map((p) => h('li', {}, h('button', { class: 'item', onclick: () => manage(p) }, avatar(p),
+        ? h('ul', { class: `list${mySquads().length > 1 ? '' : ' multi'}` }, list.map((p) => h('li', {}, h('button', { class: 'item', onclick: () => manage(p) }, avatar(p),
           h('div', {}, h('b', {}, p.name), h('small', {}, [p.index_no, p.batch].filter(Boolean).join(', '))),
           !p.active ? h('span', { class: 'status excused' }, 'Inactive') : p.role === 'captain' ? h('span', { class: 'status done' }, 'Captain') : ''))))
         : h('p', { class: 'soft' }, 'No players yet.'));
-    }));
+    })));
 }
 
 // ---- Schedule and venues ----
@@ -788,7 +792,7 @@ async function schedulePage() {
     ], 'Stop weekly practice', async () => { await api('DELETE', `/schedule/${s.id}`); d.close(); toast('Weekly practice stopped'); await render(); }));
   };
 
-  return page('Schedule', null,
+  return page('Schedule', null, h('div', { class: 'split' },
     h('section', { class: 'stack' }, h('h2', {}, 'Weekly practices'),
       weekly.length ? h('ul', { class: 'list' }, weekly.map((s) => h('li', { class: 'item' },
         h('div', {}, h('b', {}, `${DAYS[s.weekday]}, ${minutes(s.start_min)} to ${minutes(s.end_min)}`),
@@ -801,7 +805,7 @@ async function schedulePage() {
         h('div', {}, h('b', {}, v.name), h('small', {}, `Check in within ${v.radius} m`),
           h('a', { class: 'small', href: `https://www.google.com/maps?q=${v.lat},${v.lon}`, target: '_blank', rel: 'noopener' }, 'See on map')),
         h('button', { 'aria-label': `Edit ${v.name}`, onclick: () => { const d = dialog(`Edit ${v.name}`, venueForm(v, () => d.close())); } }, 'Edit')))),
-      h('details', { open: !venues.length }, h('summary', {}, 'Add a venue'), venueForm())));
+      h('details', { open: !venues.length }, h('summary', {}, 'Add a venue'), venueForm()))));
 }
 
 // ---- Reports ----
