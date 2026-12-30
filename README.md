@@ -51,18 +51,29 @@ The demo needs no database account. Its data disappears when it stops. The hall 
 
 If an admin forgets their password, run `create-admin` again with the same login id.
 
-## Hosting
+## Hosting on Vercel
+
+1. Push this project to a private GitHub repository.
+2. In Vercel choose **Add New, Project** and import it. Leave the build settings alone, because `vercel.json` sets them, including the Singapore region.
+3. Before deploying, open **Environment Variables** and add `DATABASE_URL` with the value from your `.env`.
+4. Deploy, then open the address on a phone and sign in as the admin. Every later push to the main branch updates the site.
+
+Vercel serves `public/` itself and runs the API from `api/index.js`. The free Hobby plan is for personal, non-commercial use only.
+
+## Hosting anywhere else
+
+Any host that runs Node works with `npm start`.
 
 - **HTTPS is required.** Phone browsers do not share location with plain `http://` sites, apart from `localhost`.
 - Host the site in or near Singapore, next to the database. A distant host makes every page slower.
-- Run one copy of the app. It needs no permanent disk, because all data is in Neon.
+- It needs no permanent disk, because all data is in Neon. Several copies can run at once.
 - Neon's free plan can only restore the last 6 hours. Export a backup every week, for example with `pg_dump` and the direct (not pooled) connection string.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | none | Neon connection string |
 | `PORT` | 3000 | Port to listen on |
-| `TRUST_PROXY` | off | Set to `1` only behind an HTTPS proxy, so sign-in limits use each visitor's real address |
+| `TRUST_PROXY` | off | Set to `1` only behind an HTTPS proxy, so sign-in limits use each visitor's real address. Not needed on Vercel |
 
 ## Changing practices
 

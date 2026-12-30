@@ -30,7 +30,7 @@ The server decides every check-in using its own clock and the distance from the 
 | Postgres support | Built and tested |
 | Connect the real Neon database | Done, with the hall and weekly times |
 | Practice changes for one date, profile photos | Built and tested |
-| Hosting with HTTPS | Host to be chosen |
+| Hosting with HTTPS | Ready for Vercel, not deployed yet |
 | GPS test inside the hall | To do first, once hosted |
 | Two-week trial with one squad | To do |
 | Launch with both squads | To do |
@@ -39,7 +39,7 @@ The server decides every check-in using its own clock and the distance from the 
 
 - Neon Free: 1 GB per project, 100 compute hours a month, sleeps after 5 minutes without use, restore window of 6 hours.
 - Neon Launch: pay for what you use, with up to 7 days of restore.
-- Hosting: depends on the host chosen.
+- Vercel Hobby: free, for personal and non-commercial use only.
 
 ## Later, if wanted
 
