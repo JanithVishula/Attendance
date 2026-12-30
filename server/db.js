@@ -96,6 +96,19 @@ CREATE TABLE IF NOT EXISTS failures (                -- wrong sign-ins, so every
   n INTEGER NOT NULL,
   until BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS passkeys (                -- one phone per player, unlocked with a fingerprint, face or screen lock
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  id TEXT NOT NULL UNIQUE,
+  public_key BYTEA NOT NULL,                         -- all the phone ever sends: no fingerprint or face data
+  counter BIGINT NOT NULL,
+  device TEXT,                                       -- the browser cookie it was set up with, to keep other players off this phone
+  created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS challenges (              -- one-time codes for the phone to sign
+  challenge TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS absences (                -- players saying they cannot come. The captain decides whether to excuse them
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
